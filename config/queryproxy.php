@@ -331,6 +331,29 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Migration management (ADR-031)
+    |--------------------------------------------------------------------------
+    | Off by default: while `enabled` is false the migration pages, the API
+    | endpoints and the commands behave as if the feature did not exist.
+    |
+    | `timeout` is the ceiling, in seconds, for one migration (default 3600,
+    | at most 86400); a migration may carry a shorter timeout of its own. The
+    | `migrations` queue connection derives its timings from it, not from
+    | `execution_timeout`. `lock_timeout` is how long a migration statement
+    | waits for a table or metadata lock on the target before it fails (default
+    | 5, at most 3600). Both follow the digits-only rule of ExecutionTimeout.
+    */
+
+    'migrations' => [
+        'enabled' => filter_var(env('QUERYPROXY_MIGRATIONS_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+
+        'timeout' => ExecutionTimeout::resolveMigration(env('QUERYPROXY_MIGRATION_TIMEOUT', '3600')),
+
+        'lock_timeout' => ExecutionTimeout::resolveLock(env('QUERYPROXY_MIGRATION_LOCK_TIMEOUT', '5')),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Network trust
     |--------------------------------------------------------------------------
     | Both lists live here rather than being read with env() at runtime: the

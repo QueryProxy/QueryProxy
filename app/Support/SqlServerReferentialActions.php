@@ -49,6 +49,14 @@ final class SqlServerReferentialActions
         'query_requests.team_id',
         'masking_rules.team_id',
         'connection_grant_requests.team_id',
+        // teams -> migration_projects reaches migration_targets and migration_runs
+        // a second time through connections (ADR-031); the team's projects are
+        // removed by releaseTeamRows() before the team.
+        'migration_projects.team_id',
+        // migration_projects -> {migration_runs -> migration_steps, project_migrations}:
+        // a step is reached through its run and through its migration. Steps
+        // cascade from the run only; they are removed before their project.
+        'migration_steps.migration_id',
         // users -> connections and the second foreign keys to users: a user
         // is soft deleted (ADR-018), these only matter for a hard delete,
         // which releaseUserReferences() turns into SET NULL again.
@@ -81,8 +89,9 @@ final class SqlServerReferentialActions
     }
 
     /**
-     * Delete what `ON DELETE CASCADE` on teams.id would delete from the three
-     * tables whose key is NO ACTION on SQL Server. Run before the team row is
+     * Delete what `ON DELETE CASCADE` on teams.id would delete from the tables
+     * whose key is NO ACTION on SQL Server (query requests, masking rules,
+     * grant requests, migration projects with their steps). Run before the team row is
      * deleted. Query requests go first; their chat approval tokens still
      * cascade in the database. Everything else of the team (members,
      * connections with their grants, requests and rules, chat integrations)
@@ -93,6 +102,15 @@ final class SqlServerReferentialActions
         $connection->table('query_requests')->where('team_id', $teamId)->delete();
         $connection->table('masking_rules')->where('team_id', $teamId)->delete();
         $connection->table('connection_grant_requests')->where('team_id', $teamId)->delete();
+
+        // Migration management (ADR-031): steps first, because their key to
+        // project_migrations is NO ACTION; the rest of a project (migrations,
+        // targets, runs) cascades from the project row.
+        $projectIds = $connection->table('migration_projects')->where('team_id', $teamId)->select('id');
+        $runIds = $connection->table('migration_runs')->whereIn('project_id', $projectIds)->select('id');
+
+        $connection->table('migration_steps')->whereIn('run_id', $runIds)->delete();
+        $connection->table('migration_projects')->where('team_id', $teamId)->delete();
     }
 
     /**

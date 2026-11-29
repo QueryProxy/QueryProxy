@@ -33,6 +33,9 @@ final class ExecutionTimeout
      */
     public const LOCK_MAX = 3600;
 
+    /** Ceiling for one migration when QUERYPROXY_MIGRATION_TIMEOUT is not set (ADR-031). */
+    public const MIGRATION_DEFAULT = 3600;
+
     public static function resolve(mixed $raw): int
     {
         return self::resolveBounded($raw, self::DEFAULT, self::MAX);
@@ -42,6 +45,29 @@ final class ExecutionTimeout
     public static function resolveLock(mixed $raw): int
     {
         return self::resolveBounded($raw, self::LOCK_DEFAULT, self::LOCK_MAX);
+    }
+
+    /**
+     * QUERYPROXY_MIGRATION_TIMEOUT: the ceiling for one migration, resolved by
+     * the same rule as the execution timeout with its own default (one hour)
+     * and the same 24 hour maximum.
+     */
+    public static function resolveMigration(mixed $raw): int
+    {
+        return self::resolveBounded($raw, self::MIGRATION_DEFAULT, self::MAX);
+    }
+
+    /**
+     * The timeout one migration runs with: its own `timeout_seconds` when set
+     * and positive, never above the ceiling; the ceiling otherwise.
+     */
+    public static function forMigration(?int $migrationTimeout, int $ceiling): int
+    {
+        if ($migrationTimeout === null || $migrationTimeout < 1) {
+            return $ceiling;
+        }
+
+        return min($migrationTimeout, $ceiling);
     }
 
     private static function resolveBounded(mixed $raw, int $default, int $max): int

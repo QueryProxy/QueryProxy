@@ -3,6 +3,7 @@
 use App\Http\Controllers\MetricsController;
 use App\Http\Middleware\AuthenticateScimToken;
 use App\Http\Middleware\EnsureAdmin;
+use App\Http\Middleware\EnsureMigrationsEnabled;
 use App\Http\Middleware\EnsureTeamRole;
 use App\Http\Middleware\EnsureUserIsActive;
 use App\Http\Middleware\RequireTwoFactor;
@@ -124,6 +125,7 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->alias([
             'admin' => EnsureAdmin::class,
             'role' => EnsureTeamRole::class,
+            'migrations.enabled' => EnsureMigrationsEnabled::class,
             '2fa.required' => RequireTwoFactor::class,
             'slack.signature' => VerifySlackSignature::class,
             'teams.hmac' => VerifyTeamsHmac::class,
