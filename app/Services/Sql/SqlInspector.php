@@ -3,7 +3,9 @@
 namespace App\Services\Sql;
 
 use App\Enums\DbDriver;
+use App\Enums\MigrationTxMode;
 use App\Enums\StatementType;
+use Closure;
 use InvalidArgumentException;
 use OverflowException;
 use PhpMyAdmin\SqlParser\Lexer;
@@ -640,10 +642,89 @@ class SqlInspector
 
     public function inspect(string $sql, ?DbDriver $driver = null): InspectionResult
     {
+        return $this->withinInspection(fn (): InspectionResult => $this->inspectRequest($sql, $driver));
+    }
+
+    /**
+     * Judge the `up` or `down` script of a migration (ADR-011 amendment,
+     * ADR-031).
+     *
+     * The script is the same guard input as a request with two differences:
+     * more than one statement is accepted without BEGIN ... COMMIT, and
+     * transaction control (BEGIN, START TRANSACTION, COMMIT, END, ROLLBACK,
+     * ABORT, SAVEPOINT, RELEASE, SET TRANSACTION, autocommit, ...) is
+     * refused, because the executor owns the transaction. Every other rule
+     * applies unchanged.
+     *
+     * The result carries the statements with their prepared SQL and the
+     * transaction mode the migration runs in: MySQL and MariaDB run
+     * statement by statement; on PostgreSQL the whole script is one
+     * transaction, unless it holds a statement that cannot run in a
+     * transaction block (CREATE INDEX CONCURRENTLY, VACUUM, ...), which must
+     * then be the only statement of its migration. SQL Server and SQLite are
+     * refused.
+     */
+    public function inspectMigration(string $sql, DbDriver $driver): MigrationInspectionResult
+    {
+        if (! in_array($driver, [DbDriver::Pgsql, DbDriver::Mysql, DbDriver::Mariadb], true)) {
+            return new MigrationInspectionResult([], ["Migrations are not supported on {$driver->label()} targets."], null);
+        }
+
+        $result = $this->withinInspection(fn (): InspectionResult => $this->inspectRequest($sql, $driver, migration: true));
+        $violations = $result->violations;
+
+        if ($driver !== DbDriver::Pgsql) {
+            return new MigrationInspectionResult(
+                $result->statements,
+                $violations,
+                $violations === [] ? MigrationTxMode::PerStatement : null,
+            );
+        }
+
+        $nonTransactional = [];
+
+        foreach ($result->statements as $index => $info) {
+            $reason = $this->postgresNonTransactionalReason($this->migrationWords($this->significantTokens($info->sql)));
+
+            if ($reason !== null) {
+                $nonTransactional[$index + 1] = $reason;
+            }
+        }
+
+        if ($nonTransactional !== [] && count($result->statements) > 1) {
+            foreach ($nonTransactional as $position => $reason) {
+                $violations[] = "Statement {$position}: {$reason} cannot run inside a transaction block, so it must be the only statement of its migration; move it to a separate migration.";
+            }
+        }
+
+        $violations = array_values(array_unique($violations));
+
+        if ($violations !== []) {
+            return new MigrationInspectionResult($result->statements, $violations, null);
+        }
+
+        return new MigrationInspectionResult(
+            $result->statements,
+            [],
+            $nonTransactional === [] ? MigrationTxMode::Transactional : MigrationTxMode::NonTransactional,
+        );
+    }
+
+    /**
+     * Run one inspection and drop the per-inspection caches once the
+     * outermost one is done.
+     *
+     * @template T
+     *
+     * @param  Closure(): T  $inspection
+     * @return T
+     */
+    private function withinInspection(Closure $inspection): mixed
+    {
         $this->inspectDepth++;
 
         try {
-            return $this->inspectRequest($sql, $driver);
+            return $inspection();
         } finally {
             if (--$this->inspectDepth === 0) {
                 $this->lexedTokens = [];
@@ -653,7 +734,7 @@ class SqlInspector
         }
     }
 
-    private function inspectRequest(string $sql, ?DbDriver $driver): InspectionResult
+    private function inspectRequest(string $sql, ?DbDriver $driver, bool $migration = false): InspectionResult
     {
         [$sql, $lexicalViolation] = $this->lexicalView($sql, $driver);
 
@@ -667,20 +748,20 @@ class SqlInspector
             return new InspectionResult([], false, [$versionViolation]);
         }
 
-        $executed = $this->inspectView($sql, $driver);
+        $executed = $this->inspectView($sql, $driver, $migration);
 
         if ($skipped === null || ! $executed->passes() || $this->splitStatements($skipped) === []) {
             return $executed;
         }
 
-        return $this->reconcileSkippedReading($executed, $this->inspectView($skipped, $driver), $driver);
+        return $this->reconcileSkippedReading($executed, $this->inspectView($skipped, $driver, $migration), $driver);
     }
 
     /**
      * Split, transaction-check and judge SQL that has already been through
      * lexicalView(): one reading of the request as the server may run it.
      */
-    private function inspectView(string $sql, ?DbDriver $driver): InspectionResult
+    private function inspectView(string $sql, ?DbDriver $driver, bool $migration = false): InspectionResult
     {
         $violations = [];
         $rawStatements = $this->splitStatements($sql);
@@ -689,11 +770,31 @@ class SqlInspector
             return new InspectionResult([], false, ['No executable SQL statement found.']);
         }
 
-        [$executables, $isTransaction, $transactionViolations] = $this->extractTransaction($rawStatements);
-        $violations = array_merge($violations, $transactionViolations);
+        if ($migration) {
+            // The executor owns the transaction: any transaction control is
+            // refused and the statements are judged one by one, without the
+            // BEGIN ... COMMIT requirement a request has.
+            $executables = [];
+            $isTransaction = false;
 
-        if (count($executables) > 1 && ! $isTransaction) {
-            $violations[] = 'Multiple statements must be wrapped in an explicit transaction (BEGIN; ...; COMMIT;).';
+            foreach ($rawStatements as $index => $statementSql) {
+                $control = $this->migrationTransactionControl($statementSql);
+
+                if ($control !== null) {
+                    $violations[] = 'Statement '.($index + 1).": {$control} is not allowed in a migration: QueryProxy runs it in its own transaction.";
+
+                    continue;
+                }
+
+                $executables[$index] = $statementSql;
+            }
+        } else {
+            [$executables, $isTransaction, $transactionViolations] = $this->extractTransaction($rawStatements);
+            $violations = array_merge($violations, $transactionViolations);
+
+            if (count($executables) > 1 && ! $isTransaction) {
+                $violations[] = 'Multiple statements must be wrapped in an explicit transaction (BEGIN; ...; COMMIT;).';
+            }
         }
 
         if ($executables === [] && $violations === []) {
@@ -1040,6 +1141,192 @@ class SqlInspector
         ));
 
         return [$executables, $isTransaction, $violations];
+    }
+
+    /**
+     * The transaction-control form a migration statement is, or null when it
+     * is none. Read from the normalized text (comments stripped, literals
+     * blanked), so a comment cannot hide the keyword.
+     */
+    private function migrationTransactionControl(string $statement): ?string
+    {
+        $normalized = $this->normalize($statement);
+
+        $forms = [
+            '/^(BEGIN|START\s+TRANSACTION)\b/i' => 'BEGIN / START TRANSACTION',
+            '/^(COMMIT|END)\b/i' => 'COMMIT',
+            '/^(ROLLBACK|ABORT)\b/i' => 'ROLLBACK',
+            '/^SAVEPOINT\b/i' => 'SAVEPOINT',
+            '/^RELEASE\b/i' => 'RELEASE SAVEPOINT',
+            '/^PREPARE\s+TRANSACTION\b/i' => 'PREPARE TRANSACTION',
+            '/^XA\b/i' => 'XA transaction control',
+            '/^SET\s+((SESSION|GLOBAL|LOCAL)\s+)?TRANSACTION\b/i' => 'SET TRANSACTION',
+            '/^SET\s+SESSION\s+CHARACTERISTICS\b/i' => 'SET SESSION CHARACTERISTICS AS TRANSACTION',
+        ];
+
+        foreach ($forms as $pattern => $label) {
+            if (preg_match($pattern, $normalized) === 1) {
+                return $label;
+            }
+        }
+
+        return $this->setsAutocommit($statement) ? 'SET autocommit' : null;
+    }
+
+    /**
+     * Whether a SET statement writes the autocommit variable in any of its
+     * assignments. Read from token values, not from normalize() text (see
+     * .ai/rules/sql.md): @@local.autocommit, @@session.`autocommit`,
+     * SET `autocommit` = 0 and a second assignment of a list
+     * (SET sql_safe_updates = 1, autocommit = 0) are all the same variable.
+     */
+    private function setsAutocommit(string $statement): bool
+    {
+        $tokens = $this->significantTokens($statement);
+
+        if (! isset($tokens[0]) || ($this->tokenWords($tokens[0])[0] ?? '') !== 'SET') {
+            return false;
+        }
+
+        $index = 1;
+
+        // MariaDB's "SET STATEMENT a = 1 FOR <statement>": the assignments
+        // end at the top-level FOR.
+        if (isset($tokens[1]) && $tokens[1]->type !== TokenType::Symbol && strtoupper((string) $tokens[1]->value) === 'STATEMENT') {
+            $index = 2;
+            $forIndex = $this->topLevelForIndex($tokens, $index);
+
+            if ($forIndex !== null) {
+                $tokens = array_slice($tokens, 0, $forIndex);
+            }
+        }
+
+        foreach ($this->splitAssignments($tokens, $index) as $assignment) {
+            [, $name] = $this->variableReference($assignment, null);
+
+            if ($name === 'autocommit') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The upper-cased words of a statement at nesting depth zero; a
+     * parenthesised group is one "()" and a token that is not a bare word (a
+     * quoted name, a string, a number) is one "?". A quoted identifier can
+     * therefore never be taken for a keyword.
+     *
+     * @param  list<Token>  $tokens
+     * @return list<string>
+     */
+    private function migrationWords(array $tokens): array
+    {
+        $words = [];
+        $depth = 0;
+
+        foreach ($tokens as $token) {
+            if ($token->type === TokenType::Operator && $token->token === '(') {
+                if ($depth++ === 0) {
+                    $words[] = '()';
+                }
+
+                continue;
+            }
+
+            if ($token->type === TokenType::Operator && $token->token === ')') {
+                $depth = max(0, $depth - 1);
+
+                continue;
+            }
+
+            if ($depth > 0) {
+                continue;
+            }
+
+            if (in_array($token->type, [TokenType::Keyword, TokenType::None], true)) {
+                array_push($words, ...$this->tokenWords($token));
+
+                continue;
+            }
+
+            $words[] = '?';
+        }
+
+        return $words;
+    }
+
+    /**
+     * What makes a PostgreSQL statement unable to run inside a transaction
+     * block, or null when it can: CREATE / DROP INDEX CONCURRENTLY, REINDEX
+     * ... CONCURRENTLY, REINDEX DATABASE / SYSTEM / SCHEMA, VACUUM, CREATE / DROP
+     * DATABASE and TABLESPACE, ALTER DATABASE ... SET TABLESPACE, CLUSTER
+     * without a table and ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY.
+     * DISCARD ALL is listed too. ALTER TYPE ... ADD VALUE (own transaction
+     * before PostgreSQL 12) and the subscription commands that create or drop
+     * a replication slot (CREATE / DROP SUBSCRIPTION, ALTER SUBSCRIPTION ...
+     * REFRESH PUBLICATION) are not: whether they can run in a block depends on
+     * their options and the server version, so they are left to the target,
+     * where the transaction rolls back cleanly.
+     *
+     * @param  list<string>  $words  see migrationWords()
+     */
+    private function postgresNonTransactionalReason(array $words): ?string
+    {
+        $first = $words[0] ?? '';
+
+        switch ($first) {
+            case 'CREATE':
+                $index = ($words[1] ?? '') === 'UNIQUE' ? 2 : 1;
+
+                if (($words[$index] ?? '') === 'INDEX' && ($words[$index + 1] ?? '') === 'CONCURRENTLY') {
+                    return 'CREATE INDEX CONCURRENTLY';
+                }
+
+                return in_array($words[1] ?? '', ['DATABASE', 'TABLESPACE'], true) ? "CREATE {$words[1]}" : null;
+
+            case 'DROP':
+                if (($words[1] ?? '') === 'INDEX' && ($words[2] ?? '') === 'CONCURRENTLY') {
+                    return 'DROP INDEX CONCURRENTLY';
+                }
+
+                return in_array($words[1] ?? '', ['DATABASE', 'TABLESPACE'], true) ? "DROP {$words[1]}" : null;
+
+            case 'REINDEX':
+                $index = ($words[1] ?? '') === '()' ? 2 : 1;
+                $kind = $words[$index] ?? '';
+
+                if (in_array($kind, ['DATABASE', 'SYSTEM', 'SCHEMA'], true)) {
+                    return "REINDEX {$kind}";
+                }
+
+                return in_array($kind, ['INDEX', 'TABLE'], true) && ($words[$index + 1] ?? '') === 'CONCURRENTLY'
+                    ? 'REINDEX ... CONCURRENTLY'
+                    : null;
+
+            case 'VACUUM':
+                return 'VACUUM';
+
+            case 'DISCARD':
+                return ($words[1] ?? '') === 'ALL' ? 'DISCARD ALL' : null;
+
+            case 'CLUSTER':
+                return array_diff(array_slice($words, 1), ['()', 'VERBOSE']) === [] ? 'CLUSTER without a table' : null;
+
+            case 'ALTER':
+                if (($words[1] ?? '') === 'DATABASE' && in_array('TABLESPACE', $words, true)) {
+                    return 'ALTER DATABASE ... SET TABLESPACE';
+                }
+
+                if (($words[1] ?? '') === 'TABLE' && in_array('DETACH', $words, true) && in_array('CONCURRENTLY', $words, true)) {
+                    return 'ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY';
+                }
+
+                return null;
+        }
+
+        return null;
     }
 
     /**
