@@ -11,7 +11,7 @@ COPY public ./public
 RUN npm run build
 
 # ---- PHP application ----
-FROM php:8.5-fpm-alpine AS app
+FROM php:8.6-fpm-alpine AS app
 
 # Pick up Alpine security fixes the base image has not been rebuilt with yet.
 RUN apk upgrade --no-cache \
