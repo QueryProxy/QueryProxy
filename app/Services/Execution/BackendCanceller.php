@@ -45,6 +45,13 @@ use Throwable;
  * run only with the main identity.
  * Nothing here throws: a stop that could not be delivered returns false.
  *
+ * The migration reaper (ADR-031) also uses three read-or-end calls on the same
+ * control connection, all of them answering "could not tell" (null / false)
+ * instead of throwing: sessionExists() (is that very session still there),
+ * terminate() (pgsql only: end the session, which rolls its transaction back)
+ * and transactionStatus() (pgsql only: what became of a transaction, from its
+ * id). They only read the target's catalog and end a session; they never write.
+ *
  * The blocklist in app/Services/Sql keeps user SQL from calling
  * pg_cancel_backend / KILL; this class is the application's own use of them.
  */
@@ -55,6 +62,19 @@ class BackendCanceller
 
     /** The stamp identify() records for a CockroachDB session: its session_id, 32 hex digits, behind a marker no PostgreSQL timestamp can have. */
     private const COCKROACH_STAMP = '/^crdb:([0-9a-f]{32})$/';
+
+    /** What pg_xact_status() / txid_status() answer; null from transactionStatus() means the target could not be asked. */
+    public const XACT_COMMITTED = 'committed';
+
+    public const XACT_ABORTED = 'aborted';
+
+    public const XACT_IN_PROGRESS = 'in progress';
+
+    /** The server no longer knows the transaction (it answered NULL). */
+    public const XACT_UNKNOWN = 'unknown';
+
+    /** PostgreSQL 13 added pg_xact_status(xid8); before that only txid_status(bigint) exists. */
+    private const PG_XACT_STATUS_MIN_VERSION = 130000;
 
     public function __construct(private DynamicConnectionFactory $factory) {}
 
@@ -175,6 +195,134 @@ class BackendCanceller
         }
 
         return false;
+    }
+
+    /**
+     * Whether session $pid (the very one, by its start stamp) is still on the
+     * target: true, false, or null when that cannot be told (unreachable target,
+     * a driver without support, CockroachDB, a session the login may not see).
+     */
+    public function sessionExists(Connection $connection, int $pid, ?string $token = null): ?bool
+    {
+        $driver = $connection->driver;
+
+        if ($pid < 1 || ! in_array($driver, [DbDriver::Pgsql, DbDriver::Mysql, DbDriver::Mariadb], true)) {
+            return null;
+        }
+
+        if ($driver === DbDriver::Pgsql && $token !== null && preg_match(self::COCKROACH_STAMP, $token) === 1) {
+            return null;
+        }
+
+        $answer = $this->withControl($connection, function (DatabaseConnection $db) use ($driver, $pid, $token): ?bool {
+            if ($driver === DbDriver::Pgsql) {
+                $row = $db->selectOne(
+                    'SELECT (backend_start IS NULL) AS hidden, (backend_start = CAST(? AS timestamptz)) AS same FROM pg_stat_activity WHERE pid = ?',
+                    [$token, $pid],
+                );
+
+                if ($row === null) {
+                    return false;
+                }
+
+                // A row of another role shows no start stamp: nothing can be said about it.
+                if ($this->isTrue($row->hidden)) {
+                    return null;
+                }
+
+                return $token === null ? true : $this->isTrue($row->same);
+            }
+
+            return (int) $db->scalar('SELECT COUNT(*) FROM information_schema.processlist WHERE id = ?', [$pid]) > 0;
+        });
+
+        return is_bool($answer) ? $answer : null;
+    }
+
+    /**
+     * Ends session $pid on a PostgreSQL target. Unlike cancel() this drops the
+     * connection, so an open transaction can no longer be committed from any
+     * client. Only with the start stamp: without it the number could name
+     * somebody else's session by now.
+     *
+     * @return bool true when the server accepted the termination of that very session
+     */
+    public function terminate(Connection $connection, int $pid, ?string $token): bool
+    {
+        if ($pid < 1 || $connection->driver !== DbDriver::Pgsql || $token === null || preg_match(self::COCKROACH_STAMP, $token) === 1) {
+            return false;
+        }
+
+        return $this->withControl($connection, fn (DatabaseConnection $db): bool => (bool) $db->scalar(
+            'SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = ? AND backend_start = CAST(? AS timestamptz)',
+            [$pid, $token],
+        )) === true;
+    }
+
+    /**
+     * What became of the transaction with id $xid on a PostgreSQL target
+     * (pg_xact_status, or txid_status before PostgreSQL 13): one of the
+     * XACT_* constants, or null when the target could not be asked. $xid is
+     * what MigrationExecutor stored: the plain number of the transaction.
+     */
+    public function transactionStatus(Connection $connection, string $xid): ?string
+    {
+        if ($connection->driver !== DbDriver::Pgsql || preg_match('/^\d{1,20}$/', $xid) !== 1) {
+            return null;
+        }
+
+        $status = $this->withControl($connection, function (DatabaseConnection $db) use ($xid): string {
+            $version = (int) $db->scalar("SELECT current_setting('server_version_num')");
+
+            $answer = $version >= self::PG_XACT_STATUS_MIN_VERSION
+                ? $db->scalar('SELECT pg_xact_status(CAST(? AS xid8))', [$xid])
+                : $db->scalar('SELECT txid_status(CAST(? AS bigint))', [$xid]);
+
+            return in_array($answer, [self::XACT_COMMITTED, self::XACT_ABORTED, self::XACT_IN_PROGRESS], true) ? $answer : self::XACT_UNKNOWN;
+        });
+
+        return is_string($status) ? $status : null;
+    }
+
+    /**
+     * Run $callback on a short-lived control connection with the main identity
+     * and return its answer, or null when the target could not be reached or
+     * the callback threw. Class and code only go to the log: the message can
+     * quote host or user names.
+     *
+     * @template T
+     *
+     * @param  callable(DatabaseConnection): T  $callback
+     * @return T|null
+     */
+    private function withControl(Connection $connection, callable $callback): mixed
+    {
+        $name = null;
+
+        try {
+            $name = $this->factory->configureControl($connection);
+
+            return $callback(DB::connection($name));
+        } catch (Throwable $e) {
+            Log::warning('Could not ask the target about a migration session.', [
+                'connection_id' => $connection->id,
+                'exception' => $e::class,
+                'code' => (string) ($e->getPrevious()?->getCode() ?? $e->getCode()),
+            ]);
+
+            return null;
+        } finally {
+            if ($name !== null) {
+                DB::purge($name);
+                config(["database.connections.{$name}" => null]);
+            }
+        }
+    }
+
+    /** pdo_pgsql hands booleans back as bool; other paths as 't' / '1'. */
+    private function isTrue(mixed $value): bool
+    {
+        return $value === true || $value === 1 || $value === '1' || $value === 't' || $value === 'true';
     }
 
     private function signal(DatabaseConnection $db, DbDriver $driver, int $pid, ?string $token): bool

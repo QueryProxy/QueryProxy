@@ -135,7 +135,10 @@
                 "migration_run.started",
                 "migration_run.step_applied",
                 "migration_run.step_failed",
-                "migration_target.locked"
+                "migration_target.locked",
+                "migration_run.step_unknown",
+                "migration_run.step_verified",
+                "migration.late_completion"
             ]
         },
         "category": {

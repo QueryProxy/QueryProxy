@@ -130,6 +130,9 @@ enum AuditEvent: string
     case MigrationStepApplied = 'migration_run.step_applied';
     case MigrationStepFailed = 'migration_run.step_failed';
     case MigrationTargetLocked = 'migration_target.locked';
+    case MigrationStepUnknown = 'migration_run.step_unknown';
+    case MigrationStepVerified = 'migration_run.step_verified';
+    case MigrationLateCompletion = 'migration.late_completion';
 
     public function description(): string
     {
@@ -238,6 +241,9 @@ enum AuditEvent: string
             self::MigrationStepApplied => 'One migration of a run finished on its target and was written to the ledger (rollback: the migration was taken back) (metadata.run_id, metadata.project_id, metadata.step_id, metadata.migration_id, metadata.sequence, metadata.kind, metadata.tx_mode = transactional | per_statement | non_transactional, metadata.statements, metadata.duration_ms; metadata.run_finished is true on the last step of the run).',
             self::MigrationStepFailed => 'One migration of a run did not finish and stopped the run (metadata.run_id, metadata.project_id, metadata.step_id, metadata.migration_id, metadata.sequence, metadata.outcome = not_applied | partial | unknown, metadata.tx_mode, metadata.statement = the number of the statement that failed, absent when none was sent, metadata.applied_statements = statements that took effect on the target, metadata.error = redacted and masked).',
             self::MigrationTargetLocked => 'A migration target was locked until a DBA resolves it, because a step failed or its outcome is unknown (metadata.run_id, metadata.project_id, metadata.step_id, metadata.reason = failed | unknown | interrupted | cancelled).',
+            self::MigrationStepUnknown => 'The reaper (or the failed-job hook) found a migration step whose worker was gone and could not establish from the target whether the migration took effect; the step is `unknown` and the target stays locked (metadata.run_id, metadata.project_id, metadata.step_id, metadata.migration_id, metadata.sequence, metadata.tx_mode, metadata.settled_by = reaper | job_failed, metadata.session = gone | alive | unknown, metadata.statement = the number of the statement that was running, absent when none, metadata.applied_statements = statements known to have taken effect, metadata.error).',
+            self::MigrationStepVerified => 'The reaper established that a migration whose worker was gone had taken effect, and wrote the step as applied: from the target (PostgreSQL pg_xact_status = committed) or from the own records of the step (every statement recorded as succeeded); a rollback step also takes its migration out of the ledger; the run still ends as failed and the target stays locked until a DBA looks at it (metadata.run_id, metadata.project_id, metadata.step_id, metadata.migration_id, metadata.sequence, metadata.tx_mode, metadata.settled_by = reaper | job_failed, metadata.proof = pg_xact_status | statements, metadata.xid, absent for statements).',
+            self::MigrationLateCompletion => 'A worker finished a migration step after the reaper had already settled it; its result was not written over the settled record (metadata.run_id, metadata.project_id, metadata.step_id, metadata.migration_id, metadata.sequence, metadata.worker_outcome = what the worker found, metadata.recorded_outcome = the status the step has, metadata.statement when a single statement was the late part).',
         };
     }
 

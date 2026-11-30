@@ -5,10 +5,12 @@ namespace App\Jobs;
 use App\Models\MigrationStep;
 use App\Services\Doctor\Checks\QueueTimingCheck;
 use App\Services\Migrations\MigrationExecutor;
+use App\Services\Migrations\MigrationReaper;
 use App\Support\ExecutionTimeout;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Support\Str;
+use Throwable;
 
 /**
  * Runs one migration of an approved run on its target (ADR-031).
@@ -48,6 +50,17 @@ class ApplyMigrationStep implements ShouldQueue
         if (! $executor->execute($this->step, self::workerId())) {
             $this->requeue(self::SLOT_RETRY_DELAY);
         }
+    }
+
+    /**
+     * The queue gave up on this job (timeout, or an exception that left the
+     * step half-done). A step this worker left `running` is settled right away,
+     * the same way the reaper would after its lease ran out (R3, ADR-031): the
+     * hook never leaves a step to be run again, it only classifies it.
+     */
+    public function failed(?Throwable $exception = null): void
+    {
+        app(MigrationReaper::class)->settleAfterJobFailure($this->step, self::workerId());
     }
 
     /**

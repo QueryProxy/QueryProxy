@@ -405,6 +405,9 @@ class MigrationExecutor
             ]));
 
             if (! $recorded) {
+                // The statement ran on the target, but the reaper had already settled it: say so, write nothing over it.
+                $this->recordLateCompletion($ctx, 'statement_succeeded', ['statement' => $ordinal]);
+
                 throw new MigrationStepAbandoned("The record of statement {$ordinal} was settled by someone else.");
             }
 
@@ -426,11 +429,19 @@ class MigrationExecutor
      */
     private function commit(MigrationStepContext $ctx, DatabaseConnection $db): bool
     {
-        $moved = $this->appWrite(fn () => $this->machine->transitionStep($ctx->step, MigrationStepStatus::Running, MigrationStepStatus::Committing));
+        // The lease is part of the condition: a step the reaper has fenced must not go on to send COMMIT.
+        $moved = $this->appWrite(fn () => MigrationStep::query()
+            ->whereKey($ctx->step->id)
+            ->where('status', MigrationStepStatus::Running->value)
+            ->where('worker_id', $ctx->workerId)
+            ->where('lease_expires_at', '>', now())
+            ->update(['status' => MigrationStepStatus::Committing->value, 'updated_at' => now()]));
 
-        if (! $moved) {
+        if ($moved === 0) {
             throw new MigrationStepAbandoned('The step is no longer claimed by this worker; the transaction is not committed.');
         }
+
+        $ctx->step->refresh();
 
         try {
             $db->commit();
@@ -629,6 +640,7 @@ class MigrationExecutor
 
         if (! $settled) {
             Log::warning('A migration step was settled by someone else before this worker could record its failure.', ['step_id' => $ctx->step->id]);
+            $this->recordLateCompletion($ctx, $outcome->value);
 
             return;
         }
@@ -708,6 +720,7 @@ class MigrationExecutor
 
         if ($finished === null) {
             Log::warning('A migration step was settled by someone else before this worker could record it as applied.', ['step_id' => $ctx->step->id]);
+            $this->recordLateCompletion($ctx, MigrationStepStatus::Applied->value);
 
             return;
         }
@@ -754,21 +767,39 @@ class MigrationExecutor
     private function renewLease(MigrationStepContext $ctx): void
     {
         $this->appWrite(function () use ($ctx): void {
-            MigrationStep::query()
+            // A lease that ran out is not pushed forward again: once the reaper fenced the step, only it decides.
+            $renewed = MigrationStep::query()
                 ->whereKey($ctx->step->id)
                 ->where('worker_id', $ctx->workerId)
                 ->whereIn('status', [MigrationStepStatus::Running->value, MigrationStepStatus::Committing->value])
+                ->where('lease_expires_at', '>', now())
                 ->update([
                     'heartbeat_at' => now(),
                     'lease_expires_at' => now()->addSeconds($ctx->leaseSeconds),
                     'updated_at' => now(),
                 ]);
 
+            if ($renewed === 0 && ! $this->holdsLease($ctx)) {
+                throw new MigrationStepAbandoned('The step\'s lease ran out or it was settled by someone else; nothing more is sent.');
+            }
+
             // A slot that is no longer this step's means another migration may be running on the connection: send nothing more.
             if (! $this->slots->extend($ctx->connection->id, $ctx->step->id, $ctx->leaseSeconds)) {
                 throw new MigrationStepAbandoned('The connection\'s migration slot is no longer held by this step.');
             }
         });
+    }
+
+    /** MySQL reports changed rows, not matched ones: an update that changed nothing still means the step is ours. */
+    private function holdsLease(MigrationStepContext $ctx): bool
+    {
+        return MigrationStep::query()
+            ->whereKey($ctx->step->id)
+            ->where('worker_id', $ctx->workerId)
+            ->whereIn('status', [MigrationStepStatus::Running->value, MigrationStepStatus::Committing->value])
+            ->where('lease_expires_at', '>', now())
+            ->get()
+            ->isNotEmpty();
     }
 
     private function isLostConnection(Throwable $e): bool
@@ -780,6 +811,33 @@ class MigrationExecutor
     private function safeMessage(Throwable|string $error, MigrationStepContext $ctx): string
     {
         return $this->errors->sanitize($error, $ctx->connection);
+    }
+
+    /**
+     * This worker got a result for a step the reaper had already settled (ADR-031):
+     * the settled record stands, and the late result goes to the audit trail so a
+     * DBA can compare the two. Never fails the worker.
+     *
+     * @param  array<string, mixed>  $extra
+     */
+    private function recordLateCompletion(MigrationStepContext $ctx, string $workerOutcome, array $extra = []): void
+    {
+        try {
+            $step = $ctx->step->fresh();
+
+            audit()->record(AuditEvent::MigrationLateCompletion, team: $ctx->run->project->team, connection: $ctx->connection, metadata: [
+                'run_id' => $ctx->run->id,
+                'project_id' => $ctx->run->project_id,
+                'step_id' => $ctx->step->id,
+                'migration_id' => $ctx->step->migration_id,
+                'sequence' => $ctx->step->sequence,
+                'worker_outcome' => $workerOutcome,
+                'recorded_outcome' => $step?->status->value,
+                ...$extra,
+            ], system: true);
+        } catch (Throwable $e) {
+            Log::error('Recording a late migration completion failed.', ['step_id' => $ctx->step->id, 'exception' => $e::class]);
+        }
     }
 
     /** Notifications never undo or fail an outcome that is already written. */
