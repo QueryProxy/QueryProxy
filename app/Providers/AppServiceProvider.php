@@ -219,10 +219,12 @@ class AppServiceProvider extends ServiceProvider
     }
 
     /**
-     * Warn when the active queue would re-reserve a job before a query may finish.
+     * Warn when the active queue would re-reserve a job before it may finish.
      *
-     * With retry_after <= execution_timeout a slow query is handed out again
-     * (or failed, with tries=1) while it is still running. config/queue.php
+     * With retry_after <= the longest a job may run, a slow job is handed out
+     * again (or failed, with tries=1) while it is still running. For the
+     * `migrations` connection that bound is the migration timeout ceiling; for
+     * every other connection it is the query execution timeout. config/queue.php
      * derives a safe default, so this only fires on an explicit, too-low
      * *_QUEUE_RETRY_AFTER. Runs once per `queue:work` / `queue:listen` start
      * for the connection that worker consumes; config reads only, no I/O.
@@ -233,6 +235,20 @@ class AppServiceProvider extends ServiceProvider
 
         if ($retryAfter === null) {
             return; // sync, sqs, ... have no re-reservation window
+        }
+
+        if ($connection === 'migrations') {
+            $timeout = (int) config('queryproxy.migrations.timeout', 3600);
+
+            if ((int) $retryAfter <= $timeout) {
+                Log::warning('Queue retry_after does not exceed the migration timeout; long migrations may be re-run or marked failed while still running.', [
+                    'queue_connection' => $connection,
+                    'retry_after' => (int) $retryAfter,
+                    'migration_timeout' => $timeout,
+                ]);
+            }
+
+            return;
         }
 
         $executionTimeout = (int) config('queryproxy.execution_timeout', 300);

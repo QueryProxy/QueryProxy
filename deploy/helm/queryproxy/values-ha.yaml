@@ -24,6 +24,14 @@ config:
   extraEnv:
     QUERYPROXY_REQUIRE_2FA: admins
 
+# Migration management (ADR-031) is off. Turn it on with
+# `--set config.migrationsEnabled=true`: the chart then adds a migration-worker
+# Deployment (one replica, see `migrationWorker` in values.yaml) next to the
+# web, worker and scheduler pods. config.migrationTimeout (default 3600 s) is
+# the ceiling for one migration.
+# config:
+#   migrationsEnabled: true
+
 database:
   connection: pgsql
   host: postgres.example.internal

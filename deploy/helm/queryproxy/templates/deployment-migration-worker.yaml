@@ -1,0 +1,8 @@
+{{- if eq (include "queryproxy.usesMigrationWorker" .) "true" -}}
+{{- /*
+Executes migration runs on the `migrations` queue (ADR-031). Always exactly one
+pod, Recreate: the worker is a single supervisord process and one migration
+runs at a time anyway. With SQLite the all-in-one pod runs it instead.
+*/ -}}
+{{- include "queryproxy.deployment" (dict "ctx" . "role" "migration-worker" "cfg" .Values.migrationWorker "replicas" 1 "strategy" "Recreate") }}
+{{- end }}

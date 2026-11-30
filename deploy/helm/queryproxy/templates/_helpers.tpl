@@ -141,6 +141,8 @@ inside the cluster (Prometheus, other workloads) can use them as Host.
     "SESSION_SECURE_COOKIE" (toString $v.config.sessionSecureCookie)
     "QUERYPROXY_EXECUTION_TIMEOUT" (toString (int $v.config.executionTimeout))
     "QUERYPROXY_WORKER_PROCESSES" (toString (int $v.config.workerProcesses))
+    "QUERYPROXY_MIGRATIONS_ENABLED" (toString $v.config.migrationsEnabled)
+    "QUERYPROXY_MIGRATION_TIMEOUT" (toString (int $v.config.migrationTimeout))
     "QUERYPROXY_RESULT_DISK" $v.results.disk
     "QUERYPROXY_RESULT_TTL_DAYS" (toString (int $v.config.resultTtlDays))
     "TRUSTED_HOSTS" (include "queryproxy.trustedHosts" .)
@@ -181,6 +183,15 @@ inside the cluster (Prometheus, other workloads) can use them as Host.
 {{/* Seconds a worker pod gets to finish a running query (stopwaitsecs is +20). */}}
 {{- define "queryproxy.workerGracePeriod" -}}
 {{- add (int .Values.config.executionTimeout) 30 -}}
+{{- end -}}
+
+{{/*
+"true" when the dedicated migration worker Deployment is rendered: the feature
+is on and the application database is shared (with SQLite the all-in-one pod
+runs the migration worker itself).
+*/}}
+{{- define "queryproxy.usesMigrationWorker" -}}
+{{- and (ne (include "queryproxy.isSqlite" .) "true") .Values.config.migrationsEnabled -}}
 {{- end -}}
 
 {{/*
@@ -234,11 +245,15 @@ Argument: dict "ctx" . "role" "web|worker|scheduler|migrate".
 {{- define "queryproxy.roleEnv" -}}
 {{- $sqlite := eq (include "queryproxy.isSqlite" .ctx) "true" -}}
 {{- $runWorker := or (and $sqlite (eq .role "web")) (eq .role "worker") -}}
-{{- $runScheduler := or (and $sqlite (eq .role "web")) (eq .role "scheduler") }}
+{{- $runScheduler := or (and $sqlite (eq .role "web")) (eq .role "scheduler") -}}
+{{- /* The program itself still waits for QUERYPROXY_MIGRATIONS_ENABLED (ConfigMap). */ -}}
+{{- $runMigrationWorker := or (and $sqlite (eq .role "web")) (eq .role "migration-worker") }}
 - name: QUERYPROXY_RUN_WORKER
   value: {{ $runWorker | quote }}
 - name: QUERYPROXY_RUN_SCHEDULER
   value: {{ $runScheduler | quote }}
+- name: QUERYPROXY_RUN_MIGRATION_WORKER
+  value: {{ $runMigrationWorker | quote }}
 {{- if and .ctx.Values.admin.email (eq .role "web") }}
 - name: QUERYPROXY_ADMIN_EMAIL
   value: {{ .ctx.Values.admin.email | quote }}
@@ -291,7 +306,7 @@ Argument: dict "ctx" . "role" "web|worker|scheduler|migrate".
 {{- end -}}
 
 {{/*
-One Deployment. Argument: dict "ctx" . "role" "web|worker|scheduler"
+One Deployment. Argument: dict "ctx" . "role" "web|worker|scheduler|migration-worker"
 "cfg" <values of the role> "replicas" <int or "" to leave it to the HPA>
 "strategy" "RollingUpdate|Recreate".
 */}}
@@ -347,7 +362,8 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         {{- toYaml $ctx.Values.podSecurityContext | nindent 8 }}
-      terminationGracePeriodSeconds: {{ if $runsWorker }}{{ include "queryproxy.workerGracePeriod" $ctx }}{{ else }}{{ $ctx.Values.terminationGracePeriodSeconds.web }}{{ end }}
+      {{- /* The migration worker is not waited for: a short grace period, a restart interrupts the running migration (ADR-002 Amendment). */}}
+      terminationGracePeriodSeconds: {{ if eq $role "migration-worker" }}{{ int $cfg.terminationGracePeriodSeconds }}{{ else if $runsWorker }}{{ include "queryproxy.workerGracePeriod" $ctx }}{{ else }}{{ $ctx.Values.terminationGracePeriodSeconds.web }}{{ end }}
       containers:
         - name: queryproxy
           image: {{ include "queryproxy.image" $ctx | quote }}
