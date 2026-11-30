@@ -7,6 +7,7 @@ use App\Enums\ProjectMigrationStatus;
 use App\Models\MigrationProject;
 use App\Models\ProjectMigration;
 use App\Models\User;
+use App\Services\Migrations\MigrationChecksum;
 use Illuminate\Database\Eloquent\Factories\Factory;
 
 /**
@@ -28,8 +29,8 @@ class ProjectMigrationFactory extends Factory
     }
 
     /**
-     * A published migration with the given number. The checksum is a plain
-     * SHA-256 over the scripts; the authoring service owns the real rule.
+     * A published migration with the given number. The checksum is the one the
+     * authoring service freezes at publish time (MigrationChecksum).
      */
     public function published(int $sequence = 1, MigrationTxMode $txMode = MigrationTxMode::Transactional): static
     {
@@ -37,7 +38,7 @@ class ProjectMigrationFactory extends Factory
             'sequence' => $sequence,
             'status' => ProjectMigrationStatus::Published,
             'tx_mode' => $txMode,
-            'checksum' => hash('sha256', ($attributes['up_sql'] ?? '')."\n".($attributes['down_sql'] ?? '')),
+            'checksum' => MigrationChecksum::for($attributes['up_sql'] ?? '', $attributes['down_sql'] ?? null),
             'published_at' => now(),
         ]);
     }

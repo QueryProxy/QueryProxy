@@ -112,6 +112,17 @@ enum AuditEvent: string
     // Schema explorer (ADR-029)
     case SchemaRead = 'schema.read';
 
+    // Migration management (ADR-031)
+    case MigrationProjectCreated = 'migration_project.created';
+    case MigrationProjectUpdated = 'migration_project.updated';
+    case MigrationTargetAdded = 'migration_target.added';
+    case MigrationTargetRemoved = 'migration_target.removed';
+    case MigrationDraftCreated = 'migration.draft_created';
+    case MigrationDraftUpdated = 'migration.draft_updated';
+    case MigrationPublished = 'migration.published';
+    case MigrationWithdrawn = 'migration.withdrawn';
+    case MigrationBaselined = 'migration.baselined';
+
     public function description(): string
     {
         return match ($this) {
@@ -201,6 +212,16 @@ enum AuditEvent: string
             self::ResultDownloaded => 'The stored result of a request was downloaded (since v0.4.0 the REST API records metadata.channel = api and metadata.format).',
 
             self::SchemaRead => 'The table and column names of a connection were read from the target database for the schema explorer, through the fixed catalog queries and without an approval (ADR-029). Written for live reads only, not for answers served from the cache (metadata.source = live, metadata.objects = tables and views, metadata.columns, metadata.refreshed tells whether the user asked to bypass the cache, metadata.truncated is set when the size cap cut the listing).',
+
+            self::MigrationProjectCreated => 'A DBA created a migration project (metadata.project_id, metadata.name).',
+            self::MigrationProjectUpdated => 'A DBA renamed or re-described a migration project (metadata.project_id, metadata.name, metadata.previous_name).',
+            self::MigrationTargetAdded => 'A DBA made a connection a target of a migration project (metadata.project_id, metadata.project, metadata.driver).',
+            self::MigrationTargetRemoved => 'A DBA removed a target from a migration project; only possible while the target has no open run, is not locked and its ledger is empty (metadata.project_id, metadata.project).',
+            self::MigrationDraftCreated => 'A draft migration was written in a project (metadata.project_id, metadata.migration_id, metadata.title). The scripts are not recorded.',
+            self::MigrationDraftUpdated => 'A draft migration was changed (metadata.project_id, metadata.migration_id, metadata.title). The scripts are not recorded.',
+            self::MigrationPublished => 'A draft migration was published: numbered, its transaction mode decided and its content frozen (metadata.project_id, metadata.migration_id, metadata.sequence, metadata.title, metadata.tx_mode = transactional | per_statement | non_transactional, metadata.checksum).',
+            self::MigrationWithdrawn => 'A published migration that was applied nowhere was withdrawn; its number is not reused (metadata.project_id, metadata.migration_id, metadata.sequence, metadata.title).',
+            self::MigrationBaselined => 'A DBA marked the migrations up to a number as applied on a target with an empty ledger, without running them (metadata.project_id, metadata.project, metadata.run_id, metadata.through_sequence, metadata.migrations, optional metadata.note).',
         };
     }
 

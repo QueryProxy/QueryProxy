@@ -118,7 +118,16 @@
                 "execution.late_completion",
                 "execution.cancelled",
                 "result.downloaded",
-                "schema.read"
+                "schema.read",
+                "migration_project.created",
+                "migration_project.updated",
+                "migration_target.added",
+                "migration_target.removed",
+                "migration.draft_created",
+                "migration.draft_updated",
+                "migration.published",
+                "migration.withdrawn",
+                "migration.baselined"
             ]
         },
         "category": {
@@ -143,7 +152,10 @@
                 "request",
                 "execution",
                 "result",
-                "schema"
+                "schema",
+                "migration_project",
+                "migration_target",
+                "migration"
             ]
         },
         "actor": {
