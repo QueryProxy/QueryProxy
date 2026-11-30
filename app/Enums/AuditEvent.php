@@ -126,6 +126,10 @@ enum AuditEvent: string
     case MigrationRunApproved = 'migration_run.approved';
     case MigrationRunRejected = 'migration_run.rejected';
     case MigrationRunCancelled = 'migration_run.cancelled';
+    case MigrationRunStarted = 'migration_run.started';
+    case MigrationStepApplied = 'migration_run.step_applied';
+    case MigrationStepFailed = 'migration_run.step_failed';
+    case MigrationTargetLocked = 'migration_target.locked';
 
     public function description(): string
     {
@@ -230,6 +234,10 @@ enum AuditEvent: string
             self::MigrationRunApproved => 'A migration run was approved and queued (metadata.run_id, metadata.project_id, metadata.kind, metadata.channel = web | api | slack | teams, metadata.steps; metadata.override marks an admin override or a self-approval; an override always carries metadata.reason).',
             self::MigrationRunRejected => 'A migration run was rejected, with channel and reason (metadata.run_id, metadata.project_id, metadata.channel, metadata.reason). The target is released.',
             self::MigrationRunCancelled => 'A pending migration run was cancelled by its requester or an admin (metadata.run_id, metadata.project_id, metadata.channel). The target is released.',
+            self::MigrationRunStarted => 'The first step of an approved migration run was claimed by a worker and the run started on its target (metadata.run_id, metadata.project_id, metadata.kind = apply | rollback, metadata.steps).',
+            self::MigrationStepApplied => 'One migration of a run finished on its target and was written to the ledger (rollback: the migration was taken back) (metadata.run_id, metadata.project_id, metadata.step_id, metadata.migration_id, metadata.sequence, metadata.kind, metadata.tx_mode = transactional | per_statement | non_transactional, metadata.statements, metadata.duration_ms; metadata.run_finished is true on the last step of the run).',
+            self::MigrationStepFailed => 'One migration of a run did not finish and stopped the run (metadata.run_id, metadata.project_id, metadata.step_id, metadata.migration_id, metadata.sequence, metadata.outcome = not_applied | partial | unknown, metadata.tx_mode, metadata.statement = the number of the statement that failed, absent when none was sent, metadata.applied_statements = statements that took effect on the target, metadata.error = redacted and masked).',
+            self::MigrationTargetLocked => 'A migration target was locked until a DBA resolves it, because a step failed or its outcome is unknown (metadata.run_id, metadata.project_id, metadata.step_id, metadata.reason = failed | unknown | interrupted | cancelled).',
         };
     }
 

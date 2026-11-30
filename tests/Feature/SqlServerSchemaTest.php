@@ -148,8 +148,9 @@ test('the application schema has no multiple cascade paths on SQL Server', funct
     // The compile worked and found the keys (guards the parsing itself).
     // 20 before SCIM (ADR-026) added scim_tokens.created_by and the two keys of scim_group_user;
     // 23 before the Slack app (ADR-027) added chat_integrations.installed_by and the two keys of slack_identity_suggestions.
-    // 26 before migration management (ADR-031) added 16 keys in six tables.
-    expect($keys)->toHaveCount(42)
+    // 26 before migration management (ADR-031) added 16 keys in six tables;
+    // 42 before its connection_migration_slots table added the key to connections.
+    expect($keys)->toHaveCount(43)
         ->and(cascadePathProblems(array_values($keys)))->toBe([]);
 });
 

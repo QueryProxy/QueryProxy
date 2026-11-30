@@ -1,0 +1,794 @@
+<?php
+
+namespace App\Services\Migrations;
+
+use App\Enums\AuditEvent;
+use App\Enums\DbDriver;
+use App\Enums\MigrationLockReason;
+use App\Enums\MigrationRunStatus;
+use App\Enums\MigrationStatementStatus;
+use App\Enums\MigrationStepStatus;
+use App\Enums\MigrationTxMode;
+use App\Enums\ProjectMigrationStatus;
+use App\Models\MigrationStatementExecution;
+use App\Models\MigrationStep;
+use App\Services\Approvals\ApprovalNotifier;
+use App\Services\Connections\DynamicConnectionFactory;
+use App\Services\Execution\BackendCanceller;
+use App\Services\Execution\TargetSession;
+use App\Services\Masking\ErrorMessageSanitizer;
+use App\Services\Migrations\Contracts\DispatchesMigrationSteps;
+use App\Services\Sql\SqlInspector;
+use App\Support\ExecutionTimeout;
+use Illuminate\Contracts\Database\LostConnectionDetector;
+use Illuminate\Database\Connection as DatabaseConnection;
+use Illuminate\Database\LostConnectionException;
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use PDOException;
+use Throwable;
+
+/**
+ * Runs one migration (one step of an approved run) on its target (ADR-031,
+ * design "Migration yönetimi — yürütme modeli", sections 4 and 5).
+ *
+ * The rules that make it safe:
+ *
+ *  - Claim first. The step moves pending to running with a conditional UPDATE
+ *    that also needs the target to be running this run; a second delivery of the
+ *    same job gets false and ends without touching the target.
+ *  - Intent first. A statement is never sent before its `started` record is
+ *    committed in the application database (MigrationStateMachine::beginStatement).
+ *    A crash then leaves "recorded, outcome unknown", never "applied, unrecorded".
+ *  - A fresh target session per migration, with reconnecting refused (ADR-013):
+ *    a dropped connection is an error, never a silent re-run on a new session.
+ *    MySQL / MariaDB sessions get the sql_mode check (ADR-012).
+ *  - Checksum and guard are verified again before the first statement. A
+ *    migration changed since it was published is not run.
+ *  - PostgreSQL transactional migrations run in one transaction whose xid is
+ *    stored before the first statement, so an interrupted COMMIT can be settled
+ *    afterwards. Everything else runs statement by statement, each statement
+ *    sent on its own.
+ *  - One migration at a time per connection (ConnectionMigrationSlot).
+ *  - An outcome that cannot be written (application database down, claim lost,
+ *    COMMIT not acknowledged) is abandoned, not guessed: the records stay where
+ *    they are for the reaper.
+ *
+ * A failed step ends the run and locks the target; there is no retry here and
+ * no rollback of earlier migrations.
+ */
+class MigrationExecutor
+{
+    /** Writes to the application database that follow a statement are repeated this often before the step is abandoned. */
+    private const APP_WRITE_ATTEMPTS = 3;
+
+    private const APP_WRITE_PAUSE_MICROSECONDS = 1_500_000;
+
+    /** The slot is held this long between taking it and claiming the step. */
+    private const SLOT_LEASE_UNTIL_CLAIM = 120;
+
+    /** Lease of a claimed step beyond its timeout: the worker is given this long to settle the outcome. */
+    private const LEASE_SLACK = 30;
+
+    /** PostgreSQL 13 renamed txid_current() to pg_current_xact_id() (xid8). */
+    private const PG_XACT_ID_MIN_VERSION = 130000;
+
+    public function __construct(
+        private readonly MigrationStateMachine $machine,
+        private readonly MigrationLedger $ledger,
+        private readonly ConnectionMigrationSlot $slots,
+        private readonly DispatchesMigrationSteps $dispatcher,
+        private readonly DynamicConnectionFactory $factory,
+        private readonly SqlInspector $inspector,
+        private readonly TargetSession $session,
+        private readonly BackendCanceller $canceller,
+        private readonly ErrorMessageSanitizer $errors,
+        private readonly LostConnectionDetector $lostConnections,
+    ) {}
+
+    /**
+     * Run a step.
+     *
+     * @return bool false when another migration holds the connection's slot and the job should look again later; true otherwise (done, or nothing to do)
+     */
+    public function execute(MigrationStep $step, string $workerId): bool
+    {
+        $step = MigrationStep::query()->find($step->id);
+
+        if ($step === null || $step->status !== MigrationStepStatus::Pending) {
+            return true;
+        }
+
+        $run = $step->run;
+        $target = $run->target();
+        $connection = $run->connection;
+
+        if ($target === null || $connection === null || ! in_array($run->status, [MigrationRunStatus::Queued, MigrationRunStatus::Running], true)) {
+            return true;
+        }
+
+        $timeout = ExecutionTimeout::forMigration($step->timeout_seconds, (int) config('queryproxy.migrations.timeout', ExecutionTimeout::MIGRATION_DEFAULT));
+
+        if (! $this->slots->acquire($connection->id, $step->id, self::SLOT_LEASE_UNTIL_CLAIM)) {
+            return false;
+        }
+
+        $claimed = false;
+
+        try {
+            $this->machine->startTarget($target, $run);
+
+            $claimed = $this->machine->claimStep($step, $workerId, $timeout + self::LEASE_SLACK);
+
+            if (! $claimed) {
+                return true;
+            }
+
+            $this->process(new MigrationStepContext(
+                step: $step,
+                run: $run->refresh(),
+                target: $target->refresh(),
+                connection: $connection,
+                migration: $step->migration,
+                workerId: $workerId,
+                timeout: $timeout,
+                leaseSeconds: $timeout + self::LEASE_SLACK,
+                startedAt: hrtime(true),
+            ));
+
+            return true;
+        } finally {
+            // Only a slot nobody runs under: a copy that lost the claim must not free the winner's.
+            if (! $claimed) {
+                $this->slots->releaseIfIdle($step->id);
+            }
+        }
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | One claimed step
+    |--------------------------------------------------------------------------
+    */
+
+    private function process(MigrationStepContext $ctx): void
+    {
+        try {
+            $this->markRunStarted($ctx);
+
+            if (! $this->slots->extend($ctx->connection->id, $ctx->step->id, $ctx->leaseSeconds)) {
+                throw new MigrationPreflightFailed('The connection\'s migration slot was taken by another step before this one started; nothing was run.');
+            }
+
+            $plan = $this->prepare($ctx);
+            $db = $this->openSession($ctx, $plan['txMode']);
+
+            $this->runStatements($ctx, $plan['statements'], $plan['txMode'], $db);
+        } catch (MigrationPreflightFailed $e) {
+            $this->settleFailed($ctx, MigrationStepStatus::NotApplied, MigrationLockReason::Failed, $this->safeMessage($e, $ctx));
+        } catch (MigrationStepAbandoned $e) {
+            Log::warning('A migration step was abandoned; the reaper settles its outcome.', [
+                'step_id' => $ctx->step->id,
+                'run_id' => $ctx->run->id,
+                'reason' => $e->getMessage(),
+                'cause' => $e->getPrevious() ? $e->getPrevious()::class : null,
+            ]);
+        } catch (Throwable $e) {
+            Log::error('A migration step failed unexpectedly.', [
+                'step_id' => $ctx->step->id,
+                'run_id' => $ctx->run->id,
+                'exception' => $e::class,
+                'message' => $e->getMessage(),
+            ]);
+
+            // Before the first statement nothing reached the target, so the outcome is known.
+            if ($ctx->recordedStatements === 0) {
+                $this->settleFailed($ctx, MigrationStepStatus::NotApplied, MigrationLockReason::Failed, $this->safeMessage($e, $ctx));
+            }
+        } finally {
+            // Closing the session also rolls back a PostgreSQL transaction that was left open.
+            $this->factory->purge($ctx->connection);
+        }
+    }
+
+    private function markRunStarted(MigrationStepContext $ctx): void
+    {
+        if (! $this->machine->transitionRun($ctx->run, MigrationRunStatus::Queued, MigrationRunStatus::Running)) {
+            return;
+        }
+
+        audit()->record(AuditEvent::MigrationRunStarted, team: $ctx->run->project->team, actor: $ctx->run->reviewer, connection: $ctx->connection, metadata: [
+            'run_id' => $ctx->run->id,
+            'project_id' => $ctx->run->project_id,
+            'kind' => $ctx->run->kind->value,
+            'steps' => $ctx->run->steps()->count(),
+        ]);
+    }
+
+    /**
+     * Checks that need no contact with the target. Any failure here means
+     * nothing was sent: the step is not applied and the target is locked.
+     *
+     * @return array{statements: list<string>, txMode: MigrationTxMode}
+     *
+     * @throws MigrationPreflightFailed
+     */
+    private function prepare(MigrationStepContext $ctx): array
+    {
+        $migration = $ctx->migration;
+        $driver = $ctx->connection->driver;
+
+        if (! in_array($driver, [DbDriver::Pgsql, DbDriver::Mysql, DbDriver::Mariadb], true)) {
+            throw new MigrationPreflightFailed("Migrations are not supported on {$driver->label()} targets.");
+        }
+
+        if ($migration->status !== ProjectMigrationStatus::Published) {
+            throw new MigrationPreflightFailed('The migration is no longer published.');
+        }
+
+        $stepChecksum = $ctx->step->checksum;
+
+        if (! MigrationChecksum::matches($migration) || $stepChecksum === null || ! hash_equals((string) $migration->checksum, $stepChecksum)) {
+            throw new MigrationPreflightFailed('The migration\'s content no longer matches the checksum recorded when it was published; it is not run.');
+        }
+
+        $script = (string) ($ctx->isRollback() ? $migration->down_sql : $migration->up_sql);
+
+        if (trim($script) === '') {
+            throw new MigrationPreflightFailed('The migration has no script to run.');
+        }
+
+        $inLedger = $this->ledger->stepsQuery($ctx->target)->reorder()
+            ->where('migration_steps.migration_id', $migration->id)
+            ->exists();
+
+        if ($ctx->isRollback() && ! $inLedger) {
+            throw new MigrationPreflightFailed('The migration to roll back is not applied on this target.');
+        }
+
+        if ($ctx->isRollback() && $this->ledger->lastApplied($ctx->target)?->migration_id !== $migration->id) {
+            throw new MigrationPreflightFailed('The migration to roll back is no longer the one applied last.');
+        }
+
+        if (! $ctx->isRollback() && $inLedger) {
+            throw new MigrationPreflightFailed('The migration is already applied on this target.');
+        }
+
+        // The rules may have changed since publish: the guard reads the script again.
+        $inspection = $this->inspector->inspectMigration($script, $driver);
+
+        if (! $inspection->passes()) {
+            throw new MigrationPreflightFailed('The SQL guard refuses the migration now: '.implode(' ', $inspection->violations));
+        }
+
+        if (! $ctx->isRollback() && $ctx->step->tx_mode !== null && $ctx->step->tx_mode !== $inspection->txMode) {
+            throw new MigrationPreflightFailed('The guard classifies the migration differently than when it was published; it is not run.');
+        }
+
+        $statements = $inspection->preparedStatements();
+
+        if ($statements === []) {
+            throw new MigrationPreflightFailed('The migration has no executable statement.');
+        }
+
+        return ['statements' => $statements, 'txMode' => $inspection->txMode];
+    }
+
+    /**
+     * A fresh session on the target, ready for the first statement: no
+     * reconnecting, engine and sql_mode checked, session recorded for
+     * cancelling, limits set and, for a PostgreSQL transaction, BEGIN sent and
+     * the xid stored. No migration statement has been sent when this returns.
+     *
+     * @throws MigrationPreflightFailed when the engine is not supported
+     */
+    private function openSession(MigrationStepContext $ctx, MigrationTxMode $txMode): DatabaseConnection
+    {
+        $driver = $ctx->connection->driver;
+        $transactional = $txMode === MigrationTxMode::Transactional;
+
+        // Nothing of an earlier migration's session (search_path, SET ...) may leak into this one.
+        $this->factory->purge($ctx->connection);
+
+        $db = DB::connection($this->factory->configure($ctx->connection));
+        $db->getPdo();
+
+        $db->setReconnector(function (): never {
+            throw new LostConnectionException('The connection to the target was lost; the statement is not re-run on a new session.');
+        });
+
+        $serverVersionNum = 0;
+
+        if ($driver === DbDriver::Pgsql) {
+            $row = $db->selectOne("SELECT version() AS version, current_setting('server_version_num') AS num");
+            $version = (string) ($row->version ?? '');
+            $serverVersionNum = (int) ($row->num ?? 0);
+
+            if (str_starts_with($version, 'CockroachDB') || str_contains($version, '-YB-') || str_contains($version, 'YugabyteDB')) {
+                throw new MigrationPreflightFailed('CockroachDB and YugabyteDB targets are not supported for migrations.');
+            }
+
+            if (! $this->session->enableClientConnectionCheck($db, $serverVersionNum)) {
+                Log::info('The target does not let the migration session check its client connection; a dead worker is noticed by the reaper instead.', [
+                    'connection_id' => $ctx->connection->id,
+                ]);
+            }
+        }
+
+        $this->session->assertMigrationSessionSafe($db, $driver);
+
+        $this->recordBackendSession($ctx, $db, $driver);
+
+        if (! $transactional) {
+            $this->session->applyMigrationLimits($db, $driver, false, $ctx->timeout);
+
+            return $db;
+        }
+
+        $db->beginTransaction();
+        $this->session->applyMigrationLimits($db, $driver, true, $ctx->timeout);
+
+        $xid = (string) $db->selectOne($serverVersionNum >= self::PG_XACT_ID_MIN_VERSION
+            ? 'SELECT pg_current_xact_id()::text AS xid'
+            : 'SELECT txid_current()::text AS xid')->xid;
+
+        $this->appWrite(function () use ($ctx, $xid): void {
+            $stored = MigrationStep::query()
+                ->whereKey($ctx->step->id)
+                ->where('status', MigrationStepStatus::Running->value)
+                ->where('worker_id', $ctx->workerId)
+                ->update(['pg_xid' => $xid, 'updated_at' => now()]);
+
+            if ($stored === 0) {
+                throw new MigrationStepAbandoned('The step is no longer claimed by this worker.');
+            }
+        });
+
+        return $db;
+    }
+
+    /** Best effort: the id of the target session lets a stop or the reaper cancel what runs on it. */
+    private function recordBackendSession(MigrationStepContext $ctx, DatabaseConnection $db, DbDriver $driver): void
+    {
+        $session = $this->canceller->identify($db, $driver);
+
+        if ($session === null) {
+            return;
+        }
+
+        try {
+            MigrationStep::query()
+                ->whereKey($ctx->step->id)
+                ->where('status', MigrationStepStatus::Running->value)
+                ->update(['backend_pid' => $session['pid'], 'backend_session' => $session['token']]);
+        } catch (Throwable $e) {
+            Log::warning('Could not record the target session of a running migration step.', [
+                'step_id' => $ctx->step->id,
+                'exception' => $e::class,
+            ]);
+        }
+    }
+
+    /**
+     * Send the statements one by one, then settle the step. A statement that
+     * fails settles the step as failed and ends the loop; what cannot be
+     * settled is abandoned (MigrationStepAbandoned).
+     *
+     * @param  list<string>  $statements
+     */
+    private function runStatements(MigrationStepContext $ctx, array $statements, MigrationTxMode $txMode, DatabaseConnection $db): void
+    {
+        $transactional = $txMode === MigrationTxMode::Transactional;
+
+        foreach ($statements as $index => $sql) {
+            $ordinal = $index + 1;
+
+            $execution = $this->recordIntent($ctx, $ordinal);
+            $ctx->recordedStatements = $ordinal;
+
+            $startedAt = hrtime(true);
+
+            try {
+                $affected = $db->affectingStatement($sql);
+            } catch (Throwable $e) {
+                $this->failOnStatement($ctx, $txMode, $db, $execution, $ordinal, $sql, $e);
+
+                return;
+            }
+
+            $durationMs = intdiv(hrtime(true) - $startedAt, 1_000_000);
+
+            $recorded = $this->appWrite(fn () => $this->machine->transitionStatement($execution, MigrationStatementStatus::Started, MigrationStatementStatus::Succeeded, [
+                'affected_rows' => max(0, $affected),
+                'duration_ms' => $durationMs,
+            ]));
+
+            if (! $recorded) {
+                throw new MigrationStepAbandoned("The record of statement {$ordinal} was settled by someone else.");
+            }
+
+            $this->renewLease($ctx);
+        }
+
+        if ($transactional && ! $this->commit($ctx, $db)) {
+            return;
+        }
+
+        $this->settleApplied($ctx, $txMode, count($statements));
+    }
+
+    /**
+     * Commit the PostgreSQL transaction. The step goes to `committing` first, so a
+     * COMMIT whose answer is lost can be settled from the stored xid.
+     *
+     * @return bool true when the transaction committed
+     */
+    private function commit(MigrationStepContext $ctx, DatabaseConnection $db): bool
+    {
+        $moved = $this->appWrite(fn () => $this->machine->transitionStep($ctx->step, MigrationStepStatus::Running, MigrationStepStatus::Committing));
+
+        if (! $moved) {
+            throw new MigrationStepAbandoned('The step is no longer claimed by this worker; the transaction is not committed.');
+        }
+
+        try {
+            $db->commit();
+
+            return true;
+        } catch (Throwable $e) {
+            if ($this->isLostConnection($e)) {
+                throw new MigrationStepAbandoned('The COMMIT was sent but not acknowledged.', previous: $e);
+            }
+
+            // The server answered: the transaction did not commit (a deferred constraint, for example).
+            try {
+                $db->rollBack();
+            } catch (Throwable) {
+                // The server has nothing left to roll back.
+            }
+
+            Log::warning('The COMMIT of a migration transaction was refused by the target.', [
+                'step_id' => $ctx->step->id,
+                'exception' => $e::class,
+                'message' => $e->getMessage(),
+            ]);
+
+            $this->settleFailed($ctx, MigrationStepStatus::NotApplied, MigrationLockReason::Failed, $this->safeMessage($e, $ctx), rolledBack: true);
+
+            return false;
+        }
+    }
+
+    /**
+     * Record the intent to run a statement. Never retried into a second send:
+     * if the record turns out to exist already, the statement is not sent.
+     *
+     * @throws MigrationStepAbandoned
+     */
+    private function recordIntent(MigrationStepContext $ctx, int $ordinal): MigrationStatementExecution
+    {
+        try {
+            return $this->appWrite(fn () => $this->machine->beginStatement($ctx->step, $ordinal, $ctx->workerId));
+        } catch (InvalidMigrationTransition $e) {
+            throw new MigrationStepAbandoned($e->getMessage(), previous: $e);
+        }
+    }
+
+    /**
+     * A statement failed on the target. What that means depends on the mode:
+     *
+     *  - transaction: everything is rolled back; the step is not applied. If the
+     *    connection died instead, nobody can say whether the transaction ended
+     *    in a rollback: the reaper reads it from the xid.
+     *  - statement by statement: earlier statements stay applied (partial), or
+     *    none ran (not applied). A dead connection leaves the statement unknown.
+     */
+    private function failOnStatement(MigrationStepContext $ctx, MigrationTxMode $txMode, DatabaseConnection $db, MigrationStatementExecution $execution, int $ordinal, string $sql, Throwable $e): void
+    {
+        $transactional = $txMode === MigrationTxMode::Transactional;
+        $lost = $this->isLostConnection($e);
+
+        if ($transactional && $lost) {
+            throw new MigrationStepAbandoned("The connection to the target dropped during statement {$ordinal} of a transaction.", previous: $e);
+        }
+
+        if ($transactional) {
+            try {
+                $db->rollBack();
+            } catch (Throwable) {
+                // The server has nothing left to roll back.
+            }
+        }
+
+        Log::warning('A migration statement failed on the target.', [
+            'step_id' => $ctx->step->id,
+            'ordinal' => $ordinal,
+            'exception' => $e::class,
+            'message' => $e->getMessage(),
+        ]);
+
+        $message = $this->safeMessage($e, $ctx);
+
+        if ($transactional) {
+            $this->settleFailed($ctx, MigrationStepStatus::NotApplied, MigrationLockReason::Failed, $message, $execution, MigrationStatementStatus::Failed, rolledBack: true);
+
+            return;
+        }
+
+        // CREATE INDEX CONCURRENTLY that fails late leaves an INVALID index behind: say so, a retry would meet it.
+        if ($ctx->connection->driver === DbDriver::Pgsql && preg_match('/\bCONCURRENTLY\b/i', $sql) === 1) {
+            $message .= ' A failed CONCURRENTLY statement can leave an INVALID index on the target; check for it and drop it before retrying.';
+        }
+
+        if ($lost) {
+            $this->settleFailed($ctx, MigrationStepStatus::Unknown, MigrationLockReason::Unknown, $message, $execution, MigrationStatementStatus::Unknown);
+
+            return;
+        }
+
+        $this->settleFailed(
+            $ctx,
+            $ordinal > 1 ? MigrationStepStatus::Partial : MigrationStepStatus::NotApplied,
+            MigrationLockReason::Failed,
+            $message,
+            $execution,
+            MigrationStatementStatus::Failed,
+        );
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Settling the outcome (application database)
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * The step ended without taking full effect: record it, stop the run, lock
+     * the target, free the slot, audit, and tell the people who must know. One
+     * application-database transaction; if the step was already settled by
+     * someone else (the reaper) nothing here is written.
+     */
+    private function settleFailed(
+        MigrationStepContext $ctx,
+        MigrationStepStatus $outcome,
+        MigrationLockReason $reason,
+        string $message,
+        ?MigrationStatementExecution $failed = null,
+        MigrationStatementStatus $failedAs = MigrationStatementStatus::Failed,
+        bool $rolledBack = false,
+    ): void {
+        try {
+            $settled = $this->appWrite(fn () => DB::transaction(function () use ($ctx, $outcome, $reason, $message, $failed, $failedAs, $rolledBack): bool {
+                $step = $ctx->step;
+
+                // A step that is committing can only end as applied, not applied or unknown.
+                $from = array_values(array_filter(
+                    [MigrationStepStatus::Running, MigrationStepStatus::Committing],
+                    fn (MigrationStepStatus $status) => $status->canTransitionTo($outcome),
+                ));
+
+                if (! $this->machine->transitionStep($step, $from, $outcome, ['error_message' => $message])) {
+                    return false;
+                }
+
+                if ($rolledBack) {
+                    // Inside a transaction that was rolled back, "succeeded" proves nothing.
+                    foreach (MigrationStatementExecution::query()->where('step_id', $step->id)->where('status', MigrationStatementStatus::Succeeded->value)->get() as $statement) {
+                        $this->machine->transitionStatement($statement, MigrationStatementStatus::Succeeded, MigrationStatementStatus::RolledBack);
+                    }
+                }
+
+                if ($failed !== null) {
+                    $this->machine->transitionStatement($failed, MigrationStatementStatus::Started, $failedAs, ['error_message' => $message]);
+                }
+
+                // Queued as well: the run may not have been marked as started when the step failed.
+                $this->machine->transitionRun($ctx->run, [MigrationRunStatus::Queued, MigrationRunStatus::Running], MigrationRunStatus::Failed);
+                $this->machine->lockTarget($ctx->target, $ctx->run, $reason, $step);
+                $this->slots->release($step->id);
+
+                $applied = MigrationStatementExecution::query()
+                    ->where('step_id', $step->id)
+                    ->where('status', MigrationStatementStatus::Succeeded->value)
+                    ->get()
+                    ->count();
+
+                $base = [
+                    'run_id' => $ctx->run->id,
+                    'project_id' => $ctx->run->project_id,
+                    'step_id' => $step->id,
+                ];
+
+                audit()->record(AuditEvent::MigrationStepFailed, team: $ctx->run->project->team, actor: $ctx->run->reviewer, connection: $ctx->connection, metadata: [
+                    ...$base,
+                    'migration_id' => $step->migration_id,
+                    'sequence' => $step->sequence,
+                    'outcome' => $outcome->value,
+                    'tx_mode' => $step->tx_mode?->value,
+                    ...($failed !== null ? ['statement' => $failed->ordinal] : []),
+                    'applied_statements' => $applied,
+                    'error' => $message,
+                ]);
+
+                audit()->record(AuditEvent::MigrationTargetLocked, team: $ctx->run->project->team, actor: $ctx->run->reviewer, connection: $ctx->connection, metadata: [
+                    ...$base,
+                    'reason' => $reason->value,
+                ]);
+
+                return true;
+            }));
+        } catch (MigrationStepAbandoned $e) {
+            Log::warning('The outcome of a failed migration step could not be written; the reaper settles it.', [
+                'step_id' => $ctx->step->id,
+                'cause' => $e->getPrevious() ? $e->getPrevious()::class : null,
+            ]);
+
+            return;
+        }
+
+        if (! $settled) {
+            Log::warning('A migration step was settled by someone else before this worker could record its failure.', ['step_id' => $ctx->step->id]);
+
+            return;
+        }
+
+        $this->announce(function () use ($ctx): void {
+            $run = $ctx->run->fresh();
+
+            ApprovalNotifier::targetLocked($ctx->target->fresh(), $run);
+            ApprovalNotifier::runFinished($run);
+        });
+    }
+
+    /**
+     * The step took full effect. In one application-database transaction: it is
+     * recorded as applied (in the ledger; a rollback takes the migration out of
+     * it), the slot is freed, and either the next step is dispatched or the run
+     * ends and the target is ready again. A dispatch that fails undoes all of it.
+     */
+    private function settleApplied(MigrationStepContext $ctx, MigrationTxMode $txMode, int $statementCount): void
+    {
+        try {
+            $finished = $this->appWrite(fn () => DB::transaction(function () use ($ctx, $txMode, $statementCount): ?bool {
+                $step = $ctx->step;
+
+                if (! $this->machine->transitionStep($step, [MigrationStepStatus::Running, MigrationStepStatus::Committing], MigrationStepStatus::Applied)) {
+                    return null;
+                }
+
+                if ($ctx->isRollback()) {
+                    $taken = $this->ledger->stepsQuery($ctx->target)->reorder()
+                        ->where('migration_steps.migration_id', $step->migration_id)
+                        ->first();
+
+                    if ($taken === null || ! $this->machine->markRolledBack($taken)) {
+                        Log::warning('The migration a rollback took back was not found in the ledger.', ['step_id' => $step->id]);
+                    }
+                }
+
+                $next = MigrationStep::query()
+                    ->where('run_id', $ctx->run->id)
+                    ->where('status', MigrationStepStatus::Pending->value)
+                    ->orderBy('sequence')
+                    ->first();
+
+                $this->slots->release($step->id);
+
+                if ($next !== null) {
+                    $this->dispatcher->dispatchStep($next);
+                } else {
+                    $this->machine->transitionRun($ctx->run, MigrationRunStatus::Running, MigrationRunStatus::Succeeded);
+                    $this->machine->finishTarget($ctx->target, $ctx->run);
+                }
+
+                audit()->record(AuditEvent::MigrationStepApplied, team: $ctx->run->project->team, actor: $ctx->run->reviewer, connection: $ctx->connection, metadata: [
+                    'run_id' => $ctx->run->id,
+                    'project_id' => $ctx->run->project_id,
+                    'step_id' => $step->id,
+                    'migration_id' => $step->migration_id,
+                    'sequence' => $step->sequence,
+                    'kind' => $ctx->run->kind->value,
+                    'tx_mode' => $txMode->value,
+                    'statements' => $statementCount,
+                    'duration_ms' => $ctx->elapsedMs(),
+                    'run_finished' => $next === null,
+                ]);
+
+                return $next === null;
+            }));
+        } catch (MigrationStepAbandoned $e) {
+            Log::warning('The outcome of an applied migration step could not be written; the reaper settles it.', [
+                'step_id' => $ctx->step->id,
+                'cause' => $e->getPrevious() ? $e->getPrevious()::class : null,
+            ]);
+
+            return;
+        }
+
+        if ($finished === null) {
+            Log::warning('A migration step was settled by someone else before this worker could record it as applied.', ['step_id' => $ctx->step->id]);
+
+            return;
+        }
+
+        if ($finished) {
+            $this->announce(fn () => ApprovalNotifier::runFinished($ctx->run->fresh()));
+        }
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Helpers
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * A write to the application database that follows work on the target. It is
+     * an idempotent update, not a second execution, so it may be repeated a few
+     * times; when the database stays unreachable the step is abandoned.
+     *
+     * @template T
+     *
+     * @param  callable(): T  $write
+     * @return T
+     *
+     * @throws MigrationStepAbandoned
+     */
+    private function appWrite(callable $write): mixed
+    {
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                return $write();
+            } catch (QueryException|PDOException $e) {
+                if ($attempt >= self::APP_WRITE_ATTEMPTS) {
+                    throw new MigrationStepAbandoned('The application database could not be written.', previous: $e);
+                }
+
+                usleep(self::APP_WRITE_PAUSE_MICROSECONDS);
+            }
+        }
+    }
+
+    /** Between statements the step shows it is alive and its lease (and the slot's) runs from now. */
+    private function renewLease(MigrationStepContext $ctx): void
+    {
+        $this->appWrite(function () use ($ctx): void {
+            MigrationStep::query()
+                ->whereKey($ctx->step->id)
+                ->where('worker_id', $ctx->workerId)
+                ->whereIn('status', [MigrationStepStatus::Running->value, MigrationStepStatus::Committing->value])
+                ->update([
+                    'heartbeat_at' => now(),
+                    'lease_expires_at' => now()->addSeconds($ctx->leaseSeconds),
+                    'updated_at' => now(),
+                ]);
+
+            // A slot that is no longer this step's means another migration may be running on the connection: send nothing more.
+            if (! $this->slots->extend($ctx->connection->id, $ctx->step->id, $ctx->leaseSeconds)) {
+                throw new MigrationStepAbandoned('The connection\'s migration slot is no longer held by this step.');
+            }
+        });
+    }
+
+    private function isLostConnection(Throwable $e): bool
+    {
+        return $e instanceof LostConnectionException || $this->lostConnections->causedByLostConnection($e);
+    }
+
+    /** Redacted and masked, or the fixed message when that cannot be done (ADR-014). */
+    private function safeMessage(Throwable|string $error, MigrationStepContext $ctx): string
+    {
+        return $this->errors->sanitize($error, $ctx->connection);
+    }
+
+    /** Notifications never undo or fail an outcome that is already written. */
+    private function announce(callable $notify): void
+    {
+        try {
+            $notify();
+        } catch (Throwable $e) {
+            Log::error('Notifying about a migration run failed.', ['exception' => $e::class]);
+        }
+    }
+}

@@ -9,6 +9,8 @@ use App\Models\QueryRequest;
 use App\Models\User;
 use App\Services\Api\TokenService;
 use App\Services\Auth\TwoFactorService;
+use App\Services\Migrations\Contracts\DispatchesMigrationSteps;
+use App\Services\Migrations\MigrationStepDispatcher;
 use App\Services\Secrets\Drivers\AwsSecretsManagerDriver;
 use App\Services\Secrets\Drivers\AzureKeyVaultDriver;
 use App\Services\Secrets\Drivers\VaultDriver;
@@ -58,6 +60,10 @@ class AppServiceProvider extends ServiceProvider
         $this->app->singleton(VaultDriver::class);
         $this->app->singleton(AwsSecretsManagerDriver::class);
         $this->app->singleton(AzureKeyVaultDriver::class);
+
+        // Migration runs (ADR-031): the approval service hands its first step
+        // over through this contract; without the binding it cannot be resolved.
+        $this->app->bind(DispatchesMigrationSteps::class, MigrationStepDispatcher::class);
     }
 
     public function boot(): void

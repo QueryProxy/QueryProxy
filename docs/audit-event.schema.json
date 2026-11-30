@@ -131,7 +131,11 @@
                 "migration_run.requested",
                 "migration_run.approved",
                 "migration_run.rejected",
-                "migration_run.cancelled"
+                "migration_run.cancelled",
+                "migration_run.started",
+                "migration_run.step_applied",
+                "migration_run.step_failed",
+                "migration_target.locked"
             ]
         },
         "category": {
