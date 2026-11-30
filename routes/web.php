@@ -22,6 +22,10 @@ use App\Livewire\Audit\Index as AuditIndex;
 use App\Livewire\Connections\Index as ConnectionsIndex;
 use App\Livewire\Dashboard;
 use App\Livewire\Masking\Index as MaskingIndex;
+use App\Livewire\Migrations\MigrationEditor;
+use App\Livewire\Migrations\MigrationShow;
+use App\Livewire\Migrations\ProjectIndex as MigrationProjectIndex;
+use App\Livewire\Migrations\ProjectShow as MigrationProjectShow;
 use App\Livewire\Profile;
 use App\Livewire\Requests\Index as RequestsIndex;
 use App\Livewire\Requests\Show as RequestsShow;
@@ -135,6 +139,23 @@ Route::middleware(['auth', '2fa.required'])->group(function () {
         Route::get('/requests/{queryRequest}', RequestsShow::class)->name('requests.show');
         Route::get('/requests/{queryRequest}/download', ResultDownloadController::class)->name('requests.download');
     });
+
+    // Migration management (ADR-031). Off until QUERYPROXY_MIGRATIONS_ENABLED is set: the
+    // routes answer 404 then. The policies decide who sees and writes what inside.
+    Route::middleware(['migrations.enabled', 'role:dba,developer,auditor'])
+        ->prefix('migrations')
+        ->name('migrations.')
+        ->group(function () {
+            Route::get('/', MigrationProjectIndex::class)->name('index');
+            Route::get('/{project}', MigrationProjectShow::class)->whereNumber('project')->name('projects.show');
+            Route::get('/{project}/migrations/create', MigrationEditor::class)->whereNumber('project')->name('create');
+            Route::get('/{project}/migrations/{migration}', MigrationShow::class)
+                ->whereNumber(['project', 'migration'])
+                ->name('show');
+            Route::get('/{project}/migrations/{migration}/edit', MigrationEditor::class)
+                ->whereNumber(['project', 'migration'])
+                ->name('edit');
+        });
 
     // SCIM endpoint URL and tokens (ADR-026): system admins only.
     Route::get('/settings/scim', ScimSettings::class)->middleware('admin')->name('settings.scim');

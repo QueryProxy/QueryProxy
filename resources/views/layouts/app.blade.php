@@ -90,6 +90,9 @@
                 @if (Route::has('requests.index'))
                     <x-ui.nav-item :href="route('requests.index')" :active="request()->routeIs('requests.*')" icon="list">Requests</x-ui.nav-item>
                 @endif
+                @if (config('queryproxy.migrations.enabled') && Route::has('migrations.index') && ($role !== null || $user->isAdmin()))
+                    <x-ui.nav-item :href="route('migrations.index')" :active="request()->routeIs('migrations.*')" icon="refresh">Migrations</x-ui.nav-item>
+                @endif
 
                 @if ($isDba)
                     <div class="eyebrow px-2 pt-3.5 pb-1.5">Governance</div>
