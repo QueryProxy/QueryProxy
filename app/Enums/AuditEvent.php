@@ -122,6 +122,10 @@ enum AuditEvent: string
     case MigrationPublished = 'migration.published';
     case MigrationWithdrawn = 'migration.withdrawn';
     case MigrationBaselined = 'migration.baselined';
+    case MigrationRunRequested = 'migration_run.requested';
+    case MigrationRunApproved = 'migration_run.approved';
+    case MigrationRunRejected = 'migration_run.rejected';
+    case MigrationRunCancelled = 'migration_run.cancelled';
 
     public function description(): string
     {
@@ -222,6 +226,10 @@ enum AuditEvent: string
             self::MigrationPublished => 'A draft migration was published: numbered, its transaction mode decided and its content frozen (metadata.project_id, metadata.migration_id, metadata.sequence, metadata.title, metadata.tx_mode = transactional | per_statement | non_transactional, metadata.checksum).',
             self::MigrationWithdrawn => 'A published migration that was applied nowhere was withdrawn; its number is not reused (metadata.project_id, metadata.migration_id, metadata.sequence, metadata.title).',
             self::MigrationBaselined => 'A DBA marked the migrations up to a number as applied on a target with an empty ledger, without running them (metadata.project_id, metadata.project, metadata.run_id, metadata.through_sequence, metadata.migrations, optional metadata.note).',
+            self::MigrationRunRequested => 'A run was requested on a migration target: apply (a contiguous range from the first pending migration) or rollback (the migration applied last) (metadata.run_id, metadata.project_id, metadata.project, metadata.kind = apply | rollback, metadata.from_sequence, metadata.to_sequence, optional metadata.note).',
+            self::MigrationRunApproved => 'A migration run was approved and queued (metadata.run_id, metadata.project_id, metadata.kind, metadata.channel = web | api | slack | teams, metadata.steps; metadata.override marks an admin override or a self-approval; an override always carries metadata.reason).',
+            self::MigrationRunRejected => 'A migration run was rejected, with channel and reason (metadata.run_id, metadata.project_id, metadata.channel, metadata.reason). The target is released.',
+            self::MigrationRunCancelled => 'A pending migration run was cancelled by its requester or an admin (metadata.run_id, metadata.project_id, metadata.channel). The target is released.',
         };
     }
 

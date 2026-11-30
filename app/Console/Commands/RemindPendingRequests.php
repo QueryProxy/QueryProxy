@@ -2,7 +2,9 @@
 
 namespace App\Console\Commands;
 
+use App\Enums\MigrationRunStatus;
 use App\Models\ChatIntegration;
+use App\Models\MigrationRun;
 use App\Models\QueryRequest;
 use App\Services\Approvals\ApprovalNotifier;
 use Illuminate\Console\Command;
@@ -33,9 +35,10 @@ class RemindPendingRequests extends Command
         $hours = (int) config('queryproxy.pending_remind_after_hours', 4);
 
         $reminded = $hours > 0 ? $this->sendReminders($hours) : 0;
+        $remindedRuns = $hours > 0 ? $this->sendRunReminders($hours) : 0;
         $renewed = $this->renewExpiredCards();
 
-        $this->info("Reminded about {$reminded} pending request(s); renewed {$renewed} expired chat card(s).");
+        $this->info("Reminded about {$reminded} pending request(s) and {$remindedRuns} pending migration run(s); renewed {$renewed} expired chat card(s).");
 
         return self::SUCCESS;
     }
@@ -56,6 +59,36 @@ class RemindPendingRequests extends Command
                 }
 
                 ApprovalNotifier::requestReminder($request->fresh());
+                $reminded++;
+            });
+
+        return $reminded;
+    }
+
+    /**
+     * The same one-time nudge for migration runs that nobody has decided on.
+     * The claim is a conditional update, so overlapping runs send it once.
+     */
+    private function sendRunReminders(int $hours): int
+    {
+        $reminded = 0;
+
+        MigrationRun::query()
+            ->where('status', MigrationRunStatus::Pending->value)
+            ->whereNull('reminded_at')
+            ->where('created_at', '<=', now()->subHours($hours))
+            ->eachById(function (MigrationRun $run) use (&$reminded) {
+                $claimed = MigrationRun::query()
+                    ->whereKey($run->id)
+                    ->where('status', MigrationRunStatus::Pending->value)
+                    ->whereNull('reminded_at')
+                    ->update(['reminded_at' => now()]);
+
+                if ($claimed !== 1) {
+                    return;
+                }
+
+                ApprovalNotifier::runReminder($run->fresh());
                 $reminded++;
             });
 

@@ -18,7 +18,7 @@ use Illuminate\Validation\ValidationException;
  */
 class ApprovalService
 {
-    public const MAX_REASON_LENGTH = 1000;
+    public const MAX_REASON_LENGTH = DecisionRules::MAX_REASON_LENGTH;
 
     /**
      * An approval is an override when the reviewer is not a DBA of the request's
@@ -26,7 +26,7 @@ class ApprovalService
      */
     public function isOverride(QueryRequest $request, User $reviewer): bool
     {
-        return ! $reviewer->isDbaIn($request->team) || $request->user_id === $reviewer->id;
+        return DecisionRules::isOverride($request->team, $request->user_id, $reviewer);
     }
 
     /**
@@ -40,21 +40,7 @@ class ApprovalService
         Gate::forUser($reviewer)->authorize('review', $request);
 
         $isOverride = $this->isOverride($request, $reviewer);
-        $reason = trim((string) $reason);
-
-        if ($isOverride) {
-            if ($reason === '') {
-                throw ValidationException::withMessages([
-                    'reason' => 'An override needs a reason.',
-                ]);
-            }
-
-            if (mb_strlen($reason) > self::MAX_REASON_LENGTH) {
-                throw ValidationException::withMessages([
-                    'reason' => 'The reason may not be longer than '.self::MAX_REASON_LENGTH.' characters.',
-                ]);
-            }
-        }
+        $reason = DecisionRules::approvalReason($isOverride, $reason);
 
         // Conditional update so two concurrent approvals (e.g. web + a stale
         // Slack button) can never both claim the request and dispatch it twice.
@@ -68,7 +54,7 @@ class ApprovalService
             ]);
 
         if ($claimed === 0) {
-            throw new AuthorizationException('This request has already been decided.');
+            throw DecisionRules::alreadyDecided();
         }
 
         $request->refresh();
@@ -106,7 +92,7 @@ class ApprovalService
             ]);
 
         if ($claimed === 0) {
-            throw new AuthorizationException('This request has already been decided.');
+            throw DecisionRules::alreadyDecided();
         }
 
         $request->refresh();
@@ -130,7 +116,7 @@ class ApprovalService
             ->update(['status' => QueryRequestStatus::Cancelled]);
 
         if ($claimed === 0) {
-            throw new AuthorizationException('This request has already been decided.');
+            throw DecisionRules::alreadyDecided();
         }
 
         $request->refresh();

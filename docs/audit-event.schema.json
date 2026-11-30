@@ -127,7 +127,11 @@
                 "migration.draft_updated",
                 "migration.published",
                 "migration.withdrawn",
-                "migration.baselined"
+                "migration.baselined",
+                "migration_run.requested",
+                "migration_run.approved",
+                "migration_run.rejected",
+                "migration_run.cancelled"
             ]
         },
         "category": {
@@ -155,7 +159,8 @@
                 "schema",
                 "migration_project",
                 "migration_target",
-                "migration"
+                "migration",
+                "migration_run"
             ]
         },
         "actor": {

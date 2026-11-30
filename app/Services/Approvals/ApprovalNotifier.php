@@ -3,8 +3,14 @@
 namespace App\Services\Approvals;
 
 use App\Enums\TeamRole;
+use App\Models\MigrationRun;
+use App\Models\MigrationTarget;
 use App\Models\QueryRequest;
 use App\Models\User;
+use App\Notifications\MigrationRunDecided;
+use App\Notifications\MigrationRunFinished;
+use App\Notifications\MigrationRunSubmitted;
+use App\Notifications\MigrationTargetLocked;
 use App\Notifications\QueryRequestDecided;
 use App\Notifications\QueryRequestFinished;
 use App\Notifications\QueryRequestReminder;
@@ -141,5 +147,71 @@ class ApprovalNotifier
         }
 
         $request->requester->notify(new QueryRequestStopped($request, $stoppedBy));
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Migration runs (ADR-031): in-app and e-mail; chat comes with the chat phase.
+    |--------------------------------------------------------------------------
+    */
+
+    /** The team's active DBAs, except the requester of the run, hear that a run waits. */
+    public static function runSubmitted(MigrationRun $run): void
+    {
+        $dbas = $run->project->team->users()
+            ->wherePivot('role', TeamRole::Dba->value)
+            ->where('users.id', '!=', $run->requested_by)
+            ->whereNull('users.suspended_at')
+            ->get();
+
+        Notification::send($dbas, new MigrationRunSubmitted($run));
+    }
+
+    /** The one-time "still pending" nudge: the team's DBAs and any admin who is a member of the team. */
+    public static function runReminder(MigrationRun $run): void
+    {
+        $reviewers = $run->project->team->users()
+            ->where(fn ($query) => $query
+                ->where('team_user.role', TeamRole::Dba->value)
+                ->orWhere('users.is_admin', true))
+            ->where('users.id', '!=', $run->requested_by)
+            ->whereNull('users.suspended_at')
+            ->get();
+
+        Notification::send($reviewers, new MigrationRunSubmitted($run, reminder: true));
+    }
+
+    /** Approved or rejected: the requester hears the decision. */
+    public static function runDecided(MigrationRun $run): void
+    {
+        if (! $run->requester->trashed()) {
+            $run->requester->notify(new MigrationRunDecided($run));
+        }
+    }
+
+    /** The run succeeded, failed or was stopped: the requester hears the outcome. */
+    public static function runFinished(MigrationRun $run): void
+    {
+        if (! $run->requester->trashed()) {
+            $run->requester->notify(new MigrationRunFinished($run));
+        }
+    }
+
+    /**
+     * The target was locked: the team's DBAs, who resolve it, and the run's
+     * requester, who is waiting on it, hear about it once each.
+     */
+    public static function targetLocked(MigrationTarget $target, ?MigrationRun $run = null): void
+    {
+        $recipients = $target->project->team->users()
+            ->wherePivot('role', TeamRole::Dba->value)
+            ->whereNull('users.suspended_at')
+            ->get();
+
+        if ($run !== null && ! $run->requester->trashed() && ! $run->requester->isSuspended()) {
+            $recipients->push($run->requester);
+        }
+
+        Notification::send($recipients->unique('id')->values(), new MigrationTargetLocked($target, $run));
     }
 }

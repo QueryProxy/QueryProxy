@@ -15,7 +15,7 @@
     <div class="eyebrow border-b border-line px-3 py-2">Notifications</div>
 
     @forelse ($notifications as $notification)
-        <a href="{{ isset($notification->data['query_request_id']) ? route('requests.show', $notification->data['query_request_id']) : '#' }}"
+        <a href="{{ isset($notification->data['query_request_id']) ? route('requests.show', $notification->data['query_request_id']) : ($notification->data['url'] ?? '#') }}"
            class="block border-b border-line px-3 py-2 transition-colors last:border-b-0 hover:bg-raised {{ $notification->read_at ? 'text-mute' : 'font-medium text-ink-2' }}">
             {{ $notification->data['message'] ?? '' }}
             <span class="mt-0.5 block font-mono text-[10.5px] font-normal text-mute-4">{{ $notification->created_at->diffForHumans() }}</span>
