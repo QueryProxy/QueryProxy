@@ -2555,6 +2555,17 @@ test('a "/*M!" comment stays a plain comment on MySQL', function (string $sql, S
     'harmless body' => ['SELECT 1 /*M!100000 , SLEEP(1) */', StatementType::Read],
 ]);
 
+test('a quote inside a "/*M!" comment on MySQL cannot hide the code after it', function () {
+    // MySQL ends the comment at the first "*/"; reading the body as SQL (as
+    // sql-parser 6.0.2 does) would open a string there and swallow the rest.
+    $commented = inspect("DELETE FROM t WHERE id = 1 /*M! ' */ OR 1 = 1 -- '", DbDriver::Mysql);
+    $plain = inspect('DELETE FROM t WHERE id = 1 OR 1 = 1', DbDriver::Mysql);
+
+    expect($commented->violations)->toBe($plain->violations)
+        ->and($commented->violations)->not->toBe([])
+        ->and(inspect("SELECT 1 /*M! ' */; DROP TABLE t; -- '", DbDriver::Mysql)->passes())->toBeFalse();
+});
+
 test('a "/*M!" body is a comment on MySQL and a statement on MariaDB', function () {
     $sql = 'SELECT 1 /*M! ; DELETE FROM t */';
 
