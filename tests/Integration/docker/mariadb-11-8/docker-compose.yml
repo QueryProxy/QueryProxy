@@ -15,7 +15,7 @@ services:
   mariadb-11-8:
     # TLS is on by default in 11.8 as in 11.4 (self-made certificate), so the
     # server meant to have none says so.
-    image: mariadb:11.8.9@sha256:e1d5495f445654134f226f55a41ce0da227116f6f27f283101f405c794d841fc
+    image: mariadb:11.8.10@sha256:f9c8e1499321d4fef75cd16828bfa6e64a108710ab50c27a27e27812f22afc24
     command: ["--skip-ssl"]
     environment:
       MARIADB_ROOT_PASSWORD: queryproxy_test
@@ -31,7 +31,7 @@ services:
       retries: 40
 
   mariadb-11-8-tls:
-    image: mariadb:11.8.9@sha256:e1d5495f445654134f226f55a41ce0da227116f6f27f283101f405c794d841fc
+    image: mariadb:11.8.10@sha256:f9c8e1499321d4fef75cd16828bfa6e64a108710ab50c27a27e27812f22afc24
     command:
       - --ssl-ca=/certs/ca.crt
       - --ssl-cert=/certs/server.crt
