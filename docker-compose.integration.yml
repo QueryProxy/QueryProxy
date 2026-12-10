@@ -57,7 +57,7 @@
 
 services:
   pgsql:
-    image: postgres:17.11@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f
+    image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
     environment:
       POSTGRES_DB: queryproxy_test
       POSTGRES_USER: queryproxy_test
@@ -76,7 +76,7 @@ services:
       retries: 40
 
   pgsql-tls:
-    image: postgres:17.11@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f
+    image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
     # PostgreSQL refuses a key file it does not own or that others can read,
     # and a bind-mounted file keeps the owner of the host. So the key is copied
     # to a place the server owns before the stock entrypoint starts it.
