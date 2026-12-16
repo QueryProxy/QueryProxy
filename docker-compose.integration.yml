@@ -231,7 +231,7 @@ services:
     # Secure single node: TLS with the test CA, password logins. This is the
     # main CockroachDB server because an insecure one accepts no passwords at
     # all (no read-only login could be created on it) and offers no TLS.
-    image: cockroachdb/cockroach:v25.4.22@sha256:7304c3a399108e07672cc3073ae80afd5f25cec17e842fd5732c12ccbe6f5835
+    image: cockroachdb/cockroach:v25.4.23@sha256:3b206580feb921186f27ef37605b46652ae40150bfe54103c731c54eadf76841
     # The key files must not be readable by others, and a bind-mounted file keeps
     # the mode of the host, so the certificates are copied first.
     # --advertise-addr=localhost: with the default (0.0.0.0) the node cannot
@@ -269,7 +269,7 @@ services:
 
   cockroachdb-notls:
     # Insecure mode: no TLS, and any password is accepted (it is never checked).
-    image: cockroachdb/cockroach:v25.4.22@sha256:7304c3a399108e07672cc3073ae80afd5f25cec17e842fd5732c12ccbe6f5835
+    image: cockroachdb/cockroach:v25.4.23@sha256:3b206580feb921186f27ef37605b46652ae40150bfe54103c731c54eadf76841
     command: ["start-single-node", "--insecure", "--advertise-addr=localhost", "--http-addr=127.0.0.1:8080", "--cache=.25", "--max-sql-memory=.25"]
     tmpfs:
       - /cockroach/cockroach-data
