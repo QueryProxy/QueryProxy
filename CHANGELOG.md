@@ -34,8 +34,6 @@ advisory can be exploited through QueryProxy was not assessed one by one.
 
 ### Changed
 
-- The container images are now based on PHP 8.6 (`php:8.6-fpm-alpine`, was
-  8.5). Running without Docker still needs PHP 8.3 or newer.
 - Reload QueryProxy pages that were open during the upgrade: the Livewire
   update changes the browser side too.
 
