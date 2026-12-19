@@ -6,6 +6,37 @@ All notable changes to QueryProxy are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-17
+
+A security release: it updates the bundled dependencies and adds no features or
+migrations. Upgrading is recommended for every installation. Whether each
+advisory can be exploited through QueryProxy was not assessed one by one.
+
+### Security
+
+- Symfony components updated to 7.4.27 (`symfony/error-handler`,
+  `http-foundation`, `http-kernel`, `mailer`, `mime`, `routing`) for the
+  advisories published on 2026-11-25 and 2026-12-16. Among them: client IP
+  spoofing through trusted forwarded headers (CVE-2026-149602,
+  CVE-2026-149622) and crafted multipart requests that create uploaded files
+  pointing to any server file (CVE-2026-149603).
+- `laravel/framework` updated from 13.39.0 to 13.48.0 for the advisories
+  published since 0.4.2, among them temporary signed URL expiration bypasses
+  (CVE-2026-142645, CVE-2026-142647), validation bypasses and generated URLs
+  that a forwarded prefix could point to another host.
+- `livewire/livewire` updated from 4.4.8 to 4.4.12: changing the host could
+  bypass persistent middleware.
+- `guzzlehttp/guzzle` updated from 8.3.1 to 8.8.1 for several proxy handling
+  advisories, the latest being GHSA-jxpx-53gf-mvvw (a `Proxy` request header
+  used as the HTTP proxy on CLI application servers).
+- `league/commonmark` 2.10.13, `nesbot/carbon` 3.15.2, `predis/predis` 3.8.1
+  and `vlucas/phpdotenv` 5.8.1 fix denial-of-service advisories.
+
+### Changed
+
+- Reload QueryProxy pages that were open during the upgrade: the Livewire
+  update changes the browser side too.
+
 ## [0.4.2] - 2026-11-05
 
 ### Changed
@@ -1410,7 +1441,8 @@ The first public release.
 - **Deployment** — zero-config `docker compose up` (app + worker + scheduler,
   SQLite default), published container image `ghcr.io/queryproxy/queryproxy`.
 
-[Unreleased]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/QueryProxy/QueryProxy/compare/v0.3.3...v0.4.0

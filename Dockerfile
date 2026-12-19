@@ -11,7 +11,10 @@ COPY public ./public
 RUN npm run build
 
 # ---- PHP application ----
-FROM php:8.6-fpm-alpine AS app
+# Stay on PHP 8.5 until the `-mssql` variant builds on 8.6: the 8.6 image no
+# longer ships pecl, and pdo_sqlsrv supports PHP 8.6 only from 5.14.0. CI builds
+# the default variant only, so test INSTALL_SQLSRV=1 by hand when bumping this.
+FROM php:8.5-fpm-alpine AS app
 
 # Pick up Alpine security fixes the base image has not been rebuilt with yet.
 RUN apk upgrade --no-cache \
