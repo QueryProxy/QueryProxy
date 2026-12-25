@@ -3,16 +3,20 @@
 namespace App\Livewire\Migrations;
 
 use App\Enums\DbDriver;
+use App\Enums\MigrationTargetState;
 use App\Models\Connection;
 use App\Models\MigrationProject;
+use App\Models\MigrationRun;
 use App\Models\MigrationTarget;
 use App\Models\ProjectMigration;
 use App\Models\Team;
 use App\Services\Migrations\MigrationBaselineService;
 use App\Services\Migrations\MigrationLedger;
 use App\Services\Migrations\MigrationProjectService;
+use App\Services\Migrations\MigrationRunService;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Validation\ValidationException;
+use Livewire\Attributes\Locked;
 use Livewire\Attributes\Title;
 use Livewire\Component;
 use Livewire\WithPagination;
@@ -20,7 +24,8 @@ use Livewire\WithPagination;
 /**
  * One project: its migrations with their status, its targets with the summary
  * of each target's ledger, and (for a dba) adding and removing targets and the
- * baseline of a target that has nothing applied yet (ADR-031).
+ * baseline of a target that has nothing applied yet (ADR-031). Per target an
+ * apply or a rollback run is requested by whoever may request one.
  */
 #[Title('Migration project')]
 class ProjectShow extends Component
@@ -37,6 +42,24 @@ class ProjectShow extends Component
     public string $baselineThrough = '';
 
     public string $baselineNote = '';
+
+    /** The target whose apply form is open. */
+    #[Locked]
+    public ?int $applyTargetId = null;
+
+    /** The last migration of the requested range. */
+    public string $applyThrough = '';
+
+    /** The target whose rollback form is open. */
+    #[Locked]
+    public ?int $rollbackTargetId = null;
+
+    /** The migration the rollback form names; a request for another one is not sent unseen. */
+    #[Locked]
+    public ?int $rollbackSequence = null;
+
+    /** The requester's note on the apply or rollback run. */
+    public string $runNote = '';
 
     /** Result of the last target action, shown above the targets. */
     public ?string $notice = null;
@@ -132,6 +155,78 @@ class ProjectShow extends Component
         $this->notice = "{$target->connection->name}: migrations up to #{$through} are marked as applied.";
     }
 
+    public function openApply(int $targetId, MigrationLedger $ledger): void
+    {
+        $target = $this->requestableTarget($targetId);
+        $pending = $ledger->pending($target);
+
+        if ($pending->isEmpty()) {
+            throw ValidationException::withMessages(['migration' => 'Nothing is pending on this target: every published migration is applied.']);
+        }
+
+        $this->closeRunForm();
+        $this->applyTargetId = $targetId;
+        $this->applyThrough = (string) $pending->last()->sequence;
+    }
+
+    public function openRollback(int $targetId, MigrationLedger $ledger): void
+    {
+        $target = $this->requestableTarget($targetId);
+        $this->closeRunForm();
+        $this->rollbackTargetId = $targetId;
+        $this->rollbackSequence = $ledger->lastApplied($target)?->sequence;
+    }
+
+    public function closeRunForm(): void
+    {
+        $this->resetValidation();
+        $this->reset('applyTargetId', 'applyThrough', 'rollbackTargetId', 'rollbackSequence', 'runNote');
+    }
+
+    public function requestApply(MigrationRunService $runs): void
+    {
+        $target = $this->requestableTarget($this->applyTargetId ?? 0);
+
+        if (! ctype_digit($this->applyThrough)) {
+            throw ValidationException::withMessages(['sequence' => 'Choose the last migration to apply.']);
+        }
+
+        $this->openedRun($runs->requestApply($target, auth()->user(), (int) $this->applyThrough, $this->runNote));
+    }
+
+    public function requestRollback(MigrationRunService $runs, MigrationLedger $ledger): void
+    {
+        $target = $this->requestableTarget($this->rollbackTargetId ?? 0);
+        $lastApplied = $ledger->lastApplied($target)?->sequence;
+
+        // Another run may have finished while the form was open: the form is shown again for what is last now.
+        if ($lastApplied !== $this->rollbackSequence) {
+            $this->rollbackSequence = $lastApplied;
+            $this->runNote = '';
+
+            throw ValidationException::withMessages(['migration' => 'The migration applied last on this target changed; look at it again before you request the rollback.']);
+        }
+
+        $this->openedRun($runs->requestRollback($target, auth()->user(), $this->runNote));
+    }
+
+    private function requestableTarget(int $targetId): MigrationTarget
+    {
+        $target = $this->project->targets()->findOrFail($targetId);
+
+        $this->authorize('request', [MigrationRun::class, $target]);
+        $this->resetValidation();
+        $this->notice = null;
+
+        return $target;
+    }
+
+    private function openedRun(MigrationRun $run): void
+    {
+        session()->flash('run-status', "Run #{$run->id} is waiting for a DBA's approval.");
+        $this->redirectRoute('migrations.runs.show', ['run' => $run->id], navigate: false);
+    }
+
     public function render(MigrationLedger $ledger, MigrationBaselineService $baselines)
     {
         // Membership can end while a tab is open; mount's check is not enough.
@@ -144,13 +239,30 @@ class ProjectShow extends Component
             ->sortBy(fn (MigrationTarget $target) => $target->connection->name)
             ->values();
 
-        $targetRows = $targets->map(fn (MigrationTarget $target) => [
-            'target' => $target,
-            'applied' => $ledger->stepsQuery($target)->reorder()->count(),
-            'lastApplied' => $ledger->lastApplied($target)?->sequence,
-            'pending' => $ledger->pending($target)->count(),
-            'canBaseline' => $canManage && $baselines->isPossible($target),
-        ]);
+        $canResolve = false;
+
+        $targetRows = $targets->map(function (MigrationTarget $target) use ($ledger, $baselines, $project, $canManage, &$canResolve) {
+            $target->setRelation('project', $project);
+
+            $lastApplied = $ledger->lastApplied($target);
+            $pending = $ledger->pending($target);
+            $canRequest = Gate::allows('request', [MigrationRun::class, $target]);
+            $canResolve = $canResolve || Gate::allows('resolve', [MigrationRun::class, $target]);
+            $free = $target->state === MigrationTargetState::Ready && $target->active_run_id === null;
+
+            return [
+                'target' => $target,
+                'applied' => $ledger->stepsQuery($target)->reorder()->count(),
+                'lastApplied' => $lastApplied?->sequence,
+                'pending' => $pending->count(),
+                'canBaseline' => $canManage && $baselines->isPossible($target),
+                'canApply' => $canRequest && $free && $pending->isNotEmpty(),
+                'canRollback' => $canRequest && $free && $lastApplied !== null
+                    && $project->migrations()->whereKey($lastApplied->migration_id)->whereNotNull('down_sql')->where('down_sql', '<>', '')->exists(),
+                'choices' => $this->applyTargetId === $target->id ? $pending : collect(),
+                'latestRun' => $project->runs()->where('connection_id', $target->connection_id)->latest('id')->first(['id', 'status', 'kind']),
+            ];
+        });
 
         $candidates = $canManage
             ? Connection::forTeam($this->team())
@@ -179,6 +291,8 @@ class ProjectShow extends Component
             'migrations' => $migrations,
             'baselineChoices' => $baselineChoices,
             'canManage' => $canManage,
+            'canResolve' => $canResolve,
+            'running' => $targets->contains(fn (MigrationTarget $target) => $target->state === MigrationTargetState::Running),
             'canWrite' => Gate::allows('create', [ProjectMigration::class, $project]),
             'hasTargets' => $targets->isNotEmpty(),
         ]);

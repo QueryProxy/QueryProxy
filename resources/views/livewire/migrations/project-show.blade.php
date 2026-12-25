@@ -22,6 +22,13 @@
         <x-ui.alert tone="ok" icon="check" class="mb-3.5" role="status">{{ $notice }}</x-ui.alert>
     @endif
 
+    @if ($running)
+        <x-ui.alert tone="pending" icon="alert" class="mb-3.5">
+            <strong class="font-semibold text-ink">A migration is running.</strong>
+            Restarting QueryProxy or its migration worker interrupts it; the interruption is recorded and the target is locked until a DBA resolves it.
+        </x-ui.alert>
+    @endif
+
     <div class="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,26rem)]">
         <x-ui.panel title="Migrations" class="min-w-0">
             <x-ui.table>
@@ -64,9 +71,11 @@
 
         <div class="flex min-w-0 flex-col gap-4">
             <x-ui.panel title="Targets">
-                @error('target')
-                    <x-ui.alert tone="danger" icon="alert" class="m-3.5" role="alert">{{ $message }}</x-ui.alert>
-                @enderror
+                @foreach (['target', 'migration', 'down_sql'] as $key)
+                    @error($key)
+                        <x-ui.alert tone="danger" icon="alert" class="m-3.5" role="alert">{{ $message }}</x-ui.alert>
+                    @enderror
+                @endforeach
 
                 @forelse ($targetRows as $row)
                     @php($target = $row['target'])
@@ -80,6 +89,9 @@
                         @if ($target->isLocked())
                             <p class="mt-1.5 text-[12px] leading-[1.5] text-danger">
                                 Locked{{ $target->locked_reason ? ': '.$target->locked_reason->label() : '' }}. No new run can start until a DBA resolves it.
+                                <a href="{{ route('migrations.targets.resolve', ['project' => $project->id, 'target' => $target->id]) }}"
+                                   class="font-medium text-accent underline-offset-2 hover:underline"
+                                   aria-label="{{ $canResolve ? 'Resolve the lock of' : 'View the lock of' }} {{ $target->connection->name }}">{{ $canResolve ? 'Resolve' : 'View the lock' }}</a>
                             </p>
                         @endif
 
@@ -97,6 +109,70 @@
                                 <dd class="font-mono text-ink-2">{{ $row['pending'] }}</dd>
                             </div>
                         </dl>
+
+                        @if ($row['latestRun'])
+                            <p class="mt-2 flex flex-wrap items-center gap-1.5 text-[12px] text-mute-3">
+                                Latest run
+                                <a href="{{ route('migrations.runs.show', ['run' => $row['latestRun']->id]) }}" class="font-mono text-accent hover:brightness-125">#{{ $row['latestRun']->id }}</a>
+                                {{ $row['latestRun']->kind->label() }}
+                                <x-ui.badge :tone="$row['latestRun']->status->tone()">{{ $row['latestRun']->status->label() }}</x-ui.badge>
+                            </p>
+                        @endif
+
+                        @if ($row['canApply'] || $row['canRollback'])
+                            <div class="mt-2.5 flex flex-wrap gap-1.5">
+                                @if ($row['canApply'])
+                                    <x-ui.btn size="sm" variant="primary" icon="play" wire:click="openApply({{ $target->id }})"
+                                              aria-label="Apply migrations to {{ $target->connection->name }}">Apply…</x-ui.btn>
+                                @endif
+                                @if ($row['canRollback'])
+                                    <x-ui.btn size="sm" icon="arrow-left" wire:click="openRollback({{ $target->id }})"
+                                              aria-label="Roll back migration #{{ $row['lastApplied'] }} on {{ $target->connection->name }}">Roll back…</x-ui.btn>
+                                @endif
+                            </div>
+                        @endif
+
+                        @if ($applyTargetId === $target->id && $row['canApply'])
+                            <form wire:submit="requestApply" class="mt-3 flex flex-col gap-3 rounded-control border border-accent-line bg-canvas p-3">
+                                <p class="text-[12px] leading-[1.5] text-mute">
+                                    The run starts at the first pending migration, #{{ $row['choices']->first()?->sequence }}, and takes every one up to the number you choose. A DBA has to approve it before anything runs.
+                                </p>
+
+                                <x-ui.field label="Apply through" for="apply-through-{{ $target->id }}" :error="$errors->first('sequence')">
+                                    <x-ui.select id="apply-through-{{ $target->id }}" wire:model="applyThrough" required>
+                                        @foreach ($row['choices'] as $choice)
+                                            <option value="{{ $choice->sequence }}">#{{ $choice->sequence }} — {{ \Illuminate\Support\Str::limit($choice->title, 60) }}</option>
+                                        @endforeach
+                                    </x-ui.select>
+                                </x-ui.field>
+
+                                <x-ui.field label="Note" for="apply-note-{{ $target->id }}" hint="optional" :error="$errors->first('note')">
+                                    <x-ui.input id="apply-note-{{ $target->id }}" type="text" wire:model="runNote" maxlength="1000" placeholder="Shown to the DBA who reviews the run" />
+                                </x-ui.field>
+
+                                <div class="flex flex-wrap gap-2">
+                                    <x-ui.btn type="submit" variant="primary" wire:loading.attr="disabled" wire:target="requestApply">Request apply</x-ui.btn>
+                                    <x-ui.btn wire:click="closeRunForm">Cancel</x-ui.btn>
+                                </div>
+                            </form>
+                        @endif
+
+                        @if ($rollbackTargetId === $target->id && $row['canRollback'])
+                            <form wire:submit="requestRollback" class="mt-3 flex flex-col gap-3 rounded-control border border-danger-line bg-canvas p-3">
+                                <p class="text-[12px] leading-[1.5] text-mute">
+                                    Runs the down script of migration #{{ $rollbackSequence }}, the one applied last on this database. A DBA has to approve it before anything runs.
+                                </p>
+
+                                <x-ui.field label="Note" for="rollback-note-{{ $target->id }}" hint="optional" :error="$errors->first('note')">
+                                    <x-ui.input id="rollback-note-{{ $target->id }}" type="text" wire:model="runNote" maxlength="1000" placeholder="Why it has to be taken back" />
+                                </x-ui.field>
+
+                                <div class="flex flex-wrap gap-2">
+                                    <x-ui.btn type="submit" variant="danger" wire:loading.attr="disabled" wire:target="requestRollback">Request rollback</x-ui.btn>
+                                    <x-ui.btn wire:click="closeRunForm">Cancel</x-ui.btn>
+                                </div>
+                            </form>
+                        @endif
 
                         @if ($canManage)
                             <div class="mt-2.5 flex flex-wrap gap-1.5">
