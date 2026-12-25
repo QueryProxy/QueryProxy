@@ -6,7 +6,7 @@ All notable changes to QueryProxy are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.4.3] - 2026-12-17
+## [0.4.3] - 2026-12-25
 
 A security release: it updates the bundled dependencies and adds no features or
 migrations. Upgrading is recommended for every installation. Whether each
@@ -20,17 +20,28 @@ advisory can be exploited through QueryProxy was not assessed one by one.
   spoofing through trusted forwarded headers (CVE-2026-149602,
   CVE-2026-149622) and crafted multipart requests that create uploaded files
   pointing to any server file (CVE-2026-149603).
-- `laravel/framework` updated from 13.39.0 to 13.48.0 for the advisories
+- `laravel/framework` updated from 13.39.0 to 13.49.0 for the advisories
   published since 0.4.2, among them temporary signed URL expiration bypasses
   (CVE-2026-142645, CVE-2026-142647), validation bypasses and generated URLs
-  that a forwarded prefix could point to another host.
-- `livewire/livewire` updated from 4.4.8 to 4.4.12: changing the host could
-  bypass persistent middleware.
+  that a forwarded prefix could point to another host. 13.49.0 also fixes a
+  file validation bypass with nested files.
+- `livewire/livewire` updated from 4.4.8 to 4.4.13: changing the host could
+  bypass persistent middleware. 4.4.13 adds further security fixes.
 - `guzzlehttp/guzzle` updated from 8.3.1 to 8.8.1 for several proxy handling
   advisories, the latest being GHSA-jxpx-53gf-mvvw (a `Proxy` request header
   used as the HTTP proxy on CLI application servers).
-- `league/commonmark` 2.10.13, `nesbot/carbon` 3.15.2, `predis/predis` 3.8.1
-  and `vlucas/phpdotenv` 5.8.1 fix denial-of-service advisories.
+- `predis/predis` updated from 3.7.0 to 3.8.2: TLS settings were not applied to
+  discovered cluster and replication nodes (GHSA-694h-p8j6-pw4j), and string
+  client options could be called as PHP functions (GHSA-wq5p-q267-q2qv). It
+  also fixes denial-of-service advisories.
+- `mtdowling/jmespath.php` updated from 2.9.2 to 2.11.0: its compiled runtime
+  could run a PHP file planted by another local user in the shared temporary
+  directory (GHSA-c9fr-hwjh-j52m).
+- `league/commonmark` 2.11.4 (among others GHSA-3jp3-hwvj-8g9p),
+  `nesbot/carbon` 3.16.1 and `vlucas/phpdotenv` 5.8.1 fix denial-of-service
+  advisories.
+- `es-toolkit` updated from 1.52.0 to 1.54.0 (GHSA-mc5p-3gj7-h877). It is an
+  optional npm dependency of a development tool.
 
 ### Changed
 
