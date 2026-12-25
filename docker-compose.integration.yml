@@ -152,7 +152,7 @@ services:
   mariadb:
     # MariaDB 11.4 turns TLS on by itself (it makes a self-signed certificate
     # when none is given), so the server meant to have none has to say so.
-    image: mariadb:11.4.14@sha256:221c31c85c2243416cd7067326bc803694243bcf1d1edd3e655bee3e3124a476
+    image: mariadb:11.4.14@sha256:a106fece95d9c406df814614fb6c7922df0687a04b38810c794223e12758eca0
     command: ["--skip-ssl"]
     environment:
       MARIADB_ROOT_PASSWORD: queryproxy_test
@@ -168,7 +168,7 @@ services:
       retries: 40
 
   mariadb-tls:
-    image: mariadb:11.4.14@sha256:221c31c85c2243416cd7067326bc803694243bcf1d1edd3e655bee3e3124a476
+    image: mariadb:11.4.14@sha256:a106fece95d9c406df814614fb6c7922df0687a04b38810c794223e12758eca0
     command:
       - --ssl-ca=/certs/ca.crt
       - --ssl-cert=/certs/server.crt
