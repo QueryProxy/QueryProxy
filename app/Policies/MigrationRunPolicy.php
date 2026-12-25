@@ -20,6 +20,10 @@ use App\Models\User;
  * - review: a dba of the team who is not the requester; a system admin may
  *   step in and the service then records an override.
  * - cancel: the requester, while the run is pending.
+ * - stop: the requester or a dba of the team, while the run is queued or
+ *   running (a system admin passes the permission, the service checks the state).
+ * - resolve: a dba of the team, on a locked target: mark as applied, unlock,
+ *   retry. A developer, even the requester of the failed run, cannot.
  */
 class MigrationRunPolicy
 {
@@ -54,5 +58,21 @@ class MigrationRunPolicy
     public function cancel(User $user, MigrationRun $run): bool
     {
         return $run->status === MigrationRunStatus::Pending && $run->requested_by === $user->id;
+    }
+
+    /** Stop a queued or running run, after the current statement or by cancelling it. */
+    public function stop(User $user, MigrationRun $run): bool
+    {
+        if (! in_array($run->status, [MigrationRunStatus::Queued, MigrationRunStatus::Running], true)) {
+            return false;
+        }
+
+        return $run->requested_by === $user->id || $user->isDbaIn($run->project->team);
+    }
+
+    /** Resolve a locked target: "mark as applied", unlock a proven one, or retry. */
+    public function resolve(User $user, MigrationTarget $target): bool
+    {
+        return $user->isDbaIn($target->project->team);
     }
 }

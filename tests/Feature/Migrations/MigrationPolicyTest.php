@@ -1,10 +1,13 @@
 <?php
 
+use App\Enums\MigrationRunStatus;
 use App\Models\MigrationProject;
+use App\Models\MigrationRun;
 use App\Models\ProjectMigration;
 use App\Models\Team;
 use App\Models\User;
 use Illuminate\Support\Facades\Gate;
+use Tests\Support\MigrationRunWorld;
 
 /**
  * One user per role in the project's team, a dba of another team, a user
@@ -75,4 +78,22 @@ test('a dba and a developer write, publish and withdraw migrations; an auditor o
     expectOnly($users, $writers, 'withdraw', $migration);
     expectOnly($users, $writers, 'viewRawSql', $migration);
     expectOnly($users, ['dba', 'developer', 'auditor', 'admin'], 'view', $migration);
+});
+
+test('the requester and the dbas of the team stop a running run; a locked target is resolved by a dba only', function () {
+    $world = MigrationRunWorld::make();
+    $run = $world->pendingRun();
+    $users = ['writer' => $world->writer, 'reader' => $world->reader, 'dba' => $world->dba, 'auditor' => $world->auditor, 'admin' => $world->admin];
+
+    // Not before the run is queued or running.
+    expectOnly($users, ['admin'], 'stop', $run);
+
+    $run->forceFill(['status' => MigrationRunStatus::Running])->save();
+
+    expectOnly($users, ['writer', 'dba', 'admin'], 'stop', $run);
+    expectOnly($users, ['dba', 'admin'], 'resolve', [MigrationRun::class, $world->target]);
+
+    $run->forceFill(['status' => MigrationRunStatus::Failed])->save();
+
+    expectOnly($users, ['admin'], 'stop', $run);
 });

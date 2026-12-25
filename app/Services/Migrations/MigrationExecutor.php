@@ -8,8 +8,10 @@ use App\Enums\MigrationLockReason;
 use App\Enums\MigrationRunStatus;
 use App\Enums\MigrationStatementStatus;
 use App\Enums\MigrationStepStatus;
+use App\Enums\MigrationStopMode;
 use App\Enums\MigrationTxMode;
 use App\Enums\ProjectMigrationStatus;
+use App\Models\MigrationRun;
 use App\Models\MigrationStatementExecution;
 use App\Models\MigrationStep;
 use App\Services\Approvals\ApprovalNotifier;
@@ -110,7 +112,8 @@ class MigrationExecutor
 
         $timeout = ExecutionTimeout::forMigration($step->timeout_seconds, (int) config('queryproxy.migrations.timeout', ExecutionTimeout::MIGRATION_DEFAULT));
 
-        if (! $this->slots->acquire($connection->id, $step->id, self::SLOT_LEASE_UNTIL_CLAIM)) {
+        // A step whose run was asked to stop sends nothing, so it does not wait for the slot to be settled.
+        if ($run->stop_requested_at === null && ! $this->slots->acquire($connection->id, $step->id, self::SLOT_LEASE_UNTIL_CLAIM)) {
             return false;
         }
 
@@ -119,9 +122,10 @@ class MigrationExecutor
         try {
             $this->machine->startTarget($target, $run);
 
-            $claimed = $this->machine->claimStep($step, $workerId, $timeout + self::LEASE_SLACK);
+            $resume = $this->claim($step, $workerId, $timeout + self::LEASE_SLACK);
+            $claimed = $resume !== null;
 
-            if (! $claimed) {
+            if ($resume === null) {
                 return true;
             }
 
@@ -135,6 +139,8 @@ class MigrationExecutor
                 timeout: $timeout,
                 leaseSeconds: $timeout + self::LEASE_SLACK,
                 startedAt: hrtime(true),
+                carried: $resume['carried'],
+                earlierInDoubt: $resume['inDoubt'],
             ));
 
             return true;
@@ -144,6 +150,24 @@ class MigrationExecutor
                 $this->slots->releaseIfIdle($step->id);
             }
         }
+    }
+
+    /**
+     * Claim the step and, in the same transaction, give a step of a retry run
+     * the statements an earlier attempt already put on the target. A claimed
+     * step therefore always says what is there, however early it ends (a stop,
+     * a refused check, a target that cannot be reached, a dead worker), and a
+     * later retry resumes after it.
+     *
+     * @return array{carried: int, inDoubt: bool}|null null when the claim was lost
+     *
+     * @throws MigrationStepAbandoned
+     */
+    private function claim(MigrationStep $step, string $workerId, int $leaseSeconds): ?array
+    {
+        return $this->appWrite(fn () => DB::transaction(
+            fn (): ?array => $this->machine->claimStep($step, $workerId, $leaseSeconds) ? MigrationResume::resume($step) : null,
+        ));
     }
 
     /*
@@ -156,6 +180,15 @@ class MigrationExecutor
     {
         try {
             $this->markRunStarted($ctx);
+
+            // A stop asked for before this migration began: nothing is sent, and no slot is needed for that.
+            $stop = $this->requestedStop($ctx);
+
+            if ($stop !== null) {
+                $this->settleStopped($ctx, $stop, MigrationStepStatus::NotApplied, 'The run was stopped before this migration started; nothing was sent to the target.', clean: true);
+
+                return;
+            }
 
             if (! $this->slots->extend($ctx->connection->id, $ctx->step->id, $ctx->leaseSeconds)) {
                 throw new MigrationPreflightFailed('The connection\'s migration slot was taken by another step before this one started; nothing was run.');
@@ -373,7 +406,8 @@ class MigrationExecutor
     /**
      * Send the statements one by one, then settle the step. A statement that
      * fails settles the step as failed and ends the loop; what cannot be
-     * settled is abandoned (MigrationStepAbandoned).
+     * settled is abandoned (MigrationStepAbandoned). The statements a retry
+     * carried over from an earlier attempt are not sent again.
      *
      * @param  list<string>  $statements
      */
@@ -384,10 +418,25 @@ class MigrationExecutor
         foreach ($statements as $index => $sql) {
             $ordinal = $index + 1;
 
+            if ($ordinal <= $ctx->carried) {
+                continue;
+            }
+
             $execution = $this->recordIntent($ctx, $ordinal);
             $ctx->recordedStatements = $ordinal;
 
+            // Read after the intent is committed: a stop asked for later finds the `started` record and signals
+            // the statement, one asked for earlier is seen here and the statement is never sent.
+            $stop = $this->requestedStop($ctx);
+
+            if ($stop !== null) {
+                $this->stopBeforeSending($ctx, $txMode, $db, $execution, $ordinal, $stop);
+
+                return;
+            }
+
             $startedAt = hrtime(true);
+            $ctx->sent = true;
 
             try {
                 $affected = $db->affectingStatement($sql);
@@ -414,8 +463,20 @@ class MigrationExecutor
             $this->renewLease($ctx);
         }
 
-        if ($transactional && ! $this->commit($ctx, $db)) {
-            return;
+        if ($transactional) {
+            // No further statement follows the last one, so a stop asked for while it ran is read here.
+            $stop = $this->requestedStop($ctx);
+
+            if ($stop !== null) {
+                $this->rollBackForStop($db);
+                $this->settleStopped($ctx, $stop, MigrationStepStatus::NotApplied, 'The run was stopped before the transaction was committed; it was rolled back and the target is unchanged.', rolledBack: true, clean: true);
+
+                return;
+            }
+
+            if (! $this->commit($ctx, $db)) {
+                return;
+            }
         }
 
         $this->settleApplied($ctx, $txMode, count($statements));
@@ -504,6 +565,12 @@ class MigrationExecutor
             throw new MigrationStepAbandoned("The connection to the target dropped during statement {$ordinal} of a transaction.", previous: $e);
         }
 
+        if (! $lost && $this->cancelledByStop($ctx, $e)) {
+            $this->stopOnCancelledStatement($ctx, $txMode, $db, $execution, $ordinal, $sql);
+
+            return;
+        }
+
         if ($transactional) {
             try {
                 $db->rollBack();
@@ -550,9 +617,162 @@ class MigrationExecutor
 
     /*
     |--------------------------------------------------------------------------
+    | Stop requests and resuming a retried migration
+    |--------------------------------------------------------------------------
+    */
+
+    /** The stop the run was asked to make, read from the application database, or null when none was asked for. */
+    private function requestedStop(MigrationStepContext $ctx): ?MigrationStopMode
+    {
+        return $this->appWrite(function () use ($ctx): ?MigrationStopMode {
+            $run = MigrationRun::query()->whereKey($ctx->run->id)->first(['id', 'stop_requested_at', 'stop_mode']);
+
+            if ($run === null || $run->stop_requested_at === null) {
+                return null;
+            }
+
+            return $run->stop_mode ?? MigrationStopMode::AfterStatement;
+        });
+    }
+
+    /**
+     * A stop was asked for and the statement whose intent was just recorded was
+     * not sent. PostgreSQL transaction: rolled back, the target is as it was.
+     * Statement by statement: what ran before stays in place.
+     */
+    private function stopBeforeSending(MigrationStepContext $ctx, MigrationTxMode $txMode, DatabaseConnection $db, MigrationStatementExecution $execution, int $ordinal, MigrationStopMode $mode): void
+    {
+        if ($txMode === MigrationTxMode::Transactional) {
+            $this->rollBackForStop($db);
+
+            $this->settleStopped($ctx, $mode, MigrationStepStatus::NotApplied, $ordinal === 1
+                ? 'The run was stopped before the first statement was sent; nothing was run on the target.'
+                : "The run was stopped before statement {$ordinal}; the transaction was rolled back and the target is unchanged.",
+                $execution, MigrationStatementStatus::Cancelled, rolledBack: true, clean: true);
+
+            return;
+        }
+
+        if ($ordinal === 1) {
+            $this->settleStopped($ctx, $mode, MigrationStepStatus::NotApplied, 'The run was stopped before the first statement was sent; nothing was run on the target.', $execution, MigrationStatementStatus::Cancelled, clean: true);
+
+            return;
+        }
+
+        $done = $ordinal - 1;
+
+        $this->settleStopped($ctx, $mode, MigrationStepStatus::Partial, "The run was stopped after statement {$done}; {$done} statement(s) took effect and the rest did not run.", $execution, MigrationStatementStatus::Cancelled);
+    }
+
+    /**
+     * Roll the PostgreSQL transaction back because the run was asked to stop.
+     *
+     * @throws MigrationStepAbandoned when whether the transaction ended cannot be said; the reaper reads it from the xid
+     */
+    private function rollBackForStop(DatabaseConnection $db): void
+    {
+        try {
+            $db->rollBack();
+        } catch (Throwable $e) {
+            throw new MigrationStepAbandoned('The transaction could not be rolled back after a stop request.', previous: $e);
+        }
+    }
+
+    /** Whether the statement that just failed is the one a `kill` stop request cancelled on the target. */
+    private function cancelledByStop(MigrationStepContext $ctx, Throwable $e): bool
+    {
+        if ($this->requestedStop($ctx) !== MigrationStopMode::Kill) {
+            return false;
+        }
+
+        $driverError = $e instanceof QueryException ? $e->getPrevious() : $e;
+        $info = $driverError instanceof PDOException && is_array($driverError->errorInfo) ? $driverError->errorInfo : [];
+
+        return match ($ctx->connection->driver) {
+            // query_canceled
+            DbDriver::Pgsql => (string) ($info[0] ?? $e->getCode()) === '57014',
+            // ER_QUERY_INTERRUPTED, from KILL QUERY
+            default => (int) ($info[1] ?? 0) === 1317,
+        };
+    }
+
+    /**
+     * The target answered that the statement was cancelled, as a `kill` stop
+     * asked. PostgreSQL transaction: a transaction that took that error cannot
+     * commit, so the target is unchanged. A PostgreSQL statement outside one was
+     * aborted by the server. A CONCURRENTLY statement is not undone by that (it
+     * works in several transactions of its own and can leave an INVALID index),
+     * so it is `unknown`. MySQL and MariaDB: whether a cancelled statement was
+     * undone is not established (ADR-031), so it is `unknown` too.
+     */
+    private function stopOnCancelledStatement(MigrationStepContext $ctx, MigrationTxMode $txMode, DatabaseConnection $db, MigrationStatementExecution $execution, int $ordinal, string $sql): void
+    {
+        $mode = MigrationStopMode::Kill;
+
+        if ($txMode === MigrationTxMode::Transactional) {
+            try {
+                $db->rollBack();
+            } catch (Throwable) {
+                // The server has nothing left to roll back; the transaction cannot commit anyway.
+            }
+
+            $this->settleStopped($ctx, $mode, MigrationStepStatus::NotApplied, "Statement {$ordinal} was cancelled on request; the transaction was rolled back and the target is unchanged.", $execution, MigrationStatementStatus::Cancelled, rolledBack: true, clean: true);
+
+            return;
+        }
+
+        if ($ctx->connection->driver !== DbDriver::Pgsql) {
+            $this->settleStopped($ctx, $mode, MigrationStepStatus::Unknown, "Statement {$ordinal} was cancelled on request; whether it took effect could not be established.", $execution, MigrationStatementStatus::Unknown);
+
+            return;
+        }
+
+        if (preg_match('/\bCONCURRENTLY\b/i', $sql) === 1) {
+            $this->settleStopped($ctx, $mode, MigrationStepStatus::Unknown, "Statement {$ordinal} was cancelled on request; a cancelled CONCURRENTLY statement is not undone as a whole and can leave an INVALID index on the target; check for it and drop it before retrying.", $execution, MigrationStatementStatus::Unknown);
+
+            return;
+        }
+
+        $this->settleStopped(
+            $ctx,
+            $mode,
+            $ordinal > 1 ? MigrationStepStatus::Partial : MigrationStepStatus::NotApplied,
+            "Statement {$ordinal} was cancelled on request.",
+            $execution,
+            MigrationStatementStatus::Cancelled,
+        );
+    }
+
+    /*
+    |--------------------------------------------------------------------------
     | Settling the outcome (application database)
     |--------------------------------------------------------------------------
     */
+
+    /**
+     * "Not applied" says the target is unchanged. A step of a retry run can only
+     * say that when the attempt it retries left nothing there either: with
+     * statements carried over it is `partial`, and while the earlier attempt's
+     * outcome is in doubt and this one sent nothing, it stays `unknown`.
+     *
+     * @return array{0: MigrationStepStatus, 1: string} the outcome to record and its message
+     */
+    private function withEarlierAttempt(MigrationStepContext $ctx, MigrationStepStatus $outcome, string $message): array
+    {
+        if ($outcome !== MigrationStepStatus::NotApplied) {
+            return [$outcome, $message];
+        }
+
+        if ($ctx->earlierInDoubt && ! $ctx->sent) {
+            return [MigrationStepStatus::Unknown, $message.' What the earlier attempt left on the target is still not established.'];
+        }
+
+        if ($ctx->carried > 0) {
+            return [MigrationStepStatus::Partial, $message." {$ctx->carried} statement(s) of an earlier attempt are already on the target."];
+        }
+
+        return [$outcome, $message];
+    }
 
     /**
      * The step ended without taking full effect: record it, stop the run, lock
@@ -569,6 +789,12 @@ class MigrationExecutor
         MigrationStatementStatus $failedAs = MigrationStatementStatus::Failed,
         bool $rolledBack = false,
     ): void {
+        [$outcome, $message] = $this->withEarlierAttempt($ctx, $outcome, $message);
+
+        if ($outcome === MigrationStepStatus::Unknown && $reason === MigrationLockReason::Failed) {
+            $reason = MigrationLockReason::Unknown;
+        }
+
         try {
             $settled = $this->appWrite(fn () => DB::transaction(function () use ($ctx, $outcome, $reason, $message, $failed, $failedAs, $rolledBack): bool {
                 $step = $ctx->step;
@@ -649,6 +875,126 @@ class MigrationExecutor
             $run = $ctx->run->fresh();
 
             ApprovalNotifier::targetLocked($ctx->target->fresh(), $run);
+            ApprovalNotifier::runFinished($run);
+        });
+    }
+
+    /**
+     * The run ended because it was stopped. In one application-database
+     * transaction: the step and its statements are recorded, the run is
+     * `stopped`, the slot is freed and the target either goes back to ready
+     * (the stop provably left nothing behind) or is locked until a dba
+     * resolves it. The only target that goes back to ready is one this run
+     * did not find locked: a retry run that is stopped on the migration it
+     * retries leaves the target as locked as the dba found it.
+     */
+    private function settleStopped(
+        MigrationStepContext $ctx,
+        MigrationStopMode $mode,
+        MigrationStepStatus $outcome,
+        string $message,
+        ?MigrationStatementExecution $affected = null,
+        MigrationStatementStatus $affectedAs = MigrationStatementStatus::Cancelled,
+        bool $rolledBack = false,
+        bool $clean = false,
+    ): void {
+        [$outcome, $message] = $this->withEarlierAttempt($ctx, $outcome, $message);
+        $message = $this->errors->sanitize($message, $ctx->connection);
+
+        try {
+            // null: the step was settled by someone else; true: the target is locked; false: it is ready again.
+            $locked = $this->appWrite(fn () => DB::transaction(function () use ($ctx, $mode, $outcome, $message, $affected, $affectedAs, $rolledBack, $clean): ?bool {
+                $step = $ctx->step;
+
+                $from = array_values(array_filter(
+                    [MigrationStepStatus::Running, MigrationStepStatus::Committing],
+                    fn (MigrationStepStatus $status) => $status->canTransitionTo($outcome),
+                ));
+
+                if (! $this->machine->transitionStep($step, $from, $outcome, ['error_message' => $message])) {
+                    return null;
+                }
+
+                if ($rolledBack) {
+                    foreach (MigrationStatementExecution::query()->where('step_id', $step->id)->where('status', MigrationStatementStatus::Succeeded->value)->get() as $statement) {
+                        $this->machine->transitionStatement($statement, MigrationStatementStatus::Succeeded, MigrationStatementStatus::RolledBack);
+                    }
+                }
+
+                if ($affected !== null) {
+                    $this->machine->transitionStatement($affected, MigrationStatementStatus::Started, $affectedAs, ['error_message' => $message]);
+                }
+
+                $this->machine->transitionRun($ctx->run, MigrationRunStatus::Running, MigrationRunStatus::Stopped);
+
+                $keepsLock = ! $clean || MigrationResume::previousStep($step) !== null;
+
+                if ($keepsLock) {
+                    $this->machine->lockTarget($ctx->target, $ctx->run, MigrationLockReason::Cancelled, $step);
+                } else {
+                    $this->machine->finishTarget($ctx->target, $ctx->run);
+                }
+
+                $this->slots->release($step->id);
+
+                $applied = MigrationStatementExecution::query()
+                    ->where('step_id', $step->id)
+                    ->where('status', MigrationStatementStatus::Succeeded->value)
+                    ->get()
+                    ->count();
+
+                $base = [
+                    'run_id' => $ctx->run->id,
+                    'project_id' => $ctx->run->project_id,
+                    'step_id' => $step->id,
+                ];
+
+                $team = $ctx->run->project->team;
+                $stopper = $ctx->run->fresh()?->stopRequester;
+
+                audit()->record(AuditEvent::MigrationRunStopped, team: $team, actor: $stopper, connection: $ctx->connection, metadata: [
+                    ...$base,
+                    'migration_id' => $step->migration_id,
+                    'sequence' => $step->sequence,
+                    'mode' => $mode->value,
+                    'outcome' => $outcome->value,
+                    'applied_statements' => $applied,
+                    'target' => $keepsLock ? 'locked' : 'ready',
+                    'error' => $message,
+                ]);
+
+                if ($keepsLock) {
+                    audit()->record(AuditEvent::MigrationTargetLocked, team: $team, actor: $stopper, connection: $ctx->connection, metadata: [
+                        ...$base,
+                        'reason' => MigrationLockReason::Cancelled->value,
+                    ]);
+                }
+
+                return $keepsLock;
+            }));
+        } catch (MigrationStepAbandoned $e) {
+            Log::warning('The outcome of a stopped migration step could not be written; the reaper settles it.', [
+                'step_id' => $ctx->step->id,
+                'cause' => $e->getPrevious() ? $e->getPrevious()::class : null,
+            ]);
+
+            return;
+        }
+
+        if ($locked === null) {
+            Log::warning('A migration step was settled by someone else before this worker could record its stop.', ['step_id' => $ctx->step->id]);
+            $this->recordLateCompletion($ctx, $outcome->value);
+
+            return;
+        }
+
+        $this->announce(function () use ($ctx, $locked): void {
+            $run = $ctx->run->fresh();
+
+            if ($locked) {
+                ApprovalNotifier::targetLocked($ctx->target->fresh(), $run);
+            }
+
             ApprovalNotifier::runFinished($run);
         });
     }
