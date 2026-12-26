@@ -47,7 +47,8 @@ return [
     |
     | Seconds a statement waits for a lock on the target database before the
     | database gives up (pgsql lock_timeout, mysql / mariadb
-    | innodb_lock_wait_timeout, sqlsrv LOCK_TIMEOUT, sqlite busy timeout).
+    | innodb_lock_wait_timeout and, for write requests, lock_wait_timeout for
+    | metadata locks, sqlsrv LOCK_TIMEOUT, sqlite busy timeout).
     | Digits only, 1 to 3600; anything else falls back to 5 (see ExecutionTimeout).
     | The statement timeout itself is derived from the execution timeout
     | above, minus a margin, so the database stops before the job does.

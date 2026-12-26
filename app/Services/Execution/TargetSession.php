@@ -144,10 +144,28 @@ class TargetSession
         };
     }
 
-    public function applyLimits(DatabaseConnection $db, DbDriver $driver, bool $transactional, ?int $statementSeconds = null): void
+    /**
+     * Set the limits of a write run: those of limitStatements() and, on MySQL
+     * and MariaDB, the metadata lock timeout. A DDL statement on a table that
+     * another session is using waits for a metadata lock, which
+     * innodb_lock_wait_timeout (row locks) does not cover, and the server
+     * default of lock_wait_timeout is a day (MariaDB) or a year (MySQL). A
+     * read does not come through here, see beginReadOnly().
+     */
+    public function applyLimits(DatabaseConnection $db, DbDriver $driver, bool $transactional): void
     {
-        $statements = $this->limitStatements($driver, $transactional, $statementSeconds);
+        $statements = $this->limitStatements($driver, $transactional);
 
+        if (in_array($driver, [DbDriver::Mysql, DbDriver::Mariadb], true)) {
+            $statements[] = "SET SESSION lock_wait_timeout = {$this->lockTimeoutSeconds()}";
+        }
+
+        $this->sendLimitStatements($db, $statements);
+    }
+
+    /** @param  list<string>  $statements */
+    private function sendLimitStatements(DatabaseConnection $db, array $statements): void
+    {
         // Outside a transaction Laravel re-runs only the statement that hit a
         // lost connection, on the new session; the ones before it stay on the
         // old one. Whenever the PDO changed while the limits were being set,
@@ -351,13 +369,13 @@ class TargetSession
                 }
 
                 $db->unprepared('SET TRANSACTION READ ONLY');
-                $this->applyLimits($db, $driver, true, $statementSeconds);
+                $this->sendLimitStatements($db, $this->limitStatements($driver, true, $statementSeconds));
 
                 break;
 
             case DbDriver::Mysql:
             case DbDriver::Mariadb:
-                $this->applyLimits($db, $driver, false, $statementSeconds);
+                $this->sendLimitStatements($db, $this->limitStatements($driver, false, $statementSeconds));
 
                 // Session-wide, not "SET TRANSACTION READ ONLY": that form
                 // covers only the next transaction, and MySQL ends the open
@@ -384,14 +402,14 @@ class TargetSession
                 break;
 
             case DbDriver::Sqlite:
-                $this->applyLimits($db, $driver, false, $statementSeconds);
+                $this->sendLimitStatements($db, $this->limitStatements($driver, false, $statementSeconds));
                 $db->unprepared('PRAGMA query_only = ON');
 
                 break;
 
             case DbDriver::Sqlsrv:
                 // No engine-level read-only mode; the read user is the protection.
-                $this->applyLimits($db, $driver, false, $statementSeconds);
+                $this->sendLimitStatements($db, $this->limitStatements($driver, false, $statementSeconds));
 
                 // The query timeout is a driver attribute fixed when the
                 // connection opened, so a shorter one is set on the open PDO.

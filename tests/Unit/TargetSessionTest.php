@@ -82,8 +82,10 @@ test('limits that were split across a reconnect are set again on the new session
         'SET SESSION MAX_EXECUTION_TIME = 60000',
         'SET SESSION innodb_lock_wait_timeout = 7',
         'SET SESSION innodb_lock_wait_timeout = 7',
+        'SET SESSION lock_wait_timeout = 7',
         'SET SESSION MAX_EXECUTION_TIME = 60000',
         'SET SESSION innodb_lock_wait_timeout = 7',
+        'SET SESSION lock_wait_timeout = 7',
     ]);
 });
 

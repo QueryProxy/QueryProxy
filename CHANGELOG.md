@@ -6,6 +6,10 @@ All notable changes to QueryProxy are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **On MySQL and MariaDB, a write request now gives up on a metadata lock after `QUERYPROXY_LOCK_TIMEOUT` (default 5 seconds).** Before, only row locks were bounded: a DDL statement such as `ALTER TABLE` on a table that another session was using kept waiting (on MySQL for the server default of a year, on MariaDB until the statement timeout), and every later query on that table queued behind it. The write session now sets `lock_wait_timeout`, so such a request ends as `failed` with a "Lock wait timeout exceeded" error. A single DDL or DML statement that failed this way changed nothing: submit it again when the table is free, or raise `QUERYPROXY_LOCK_TIMEOUT` (at most 3600). **A request with several statements, one of them DDL, may be partly applied: check the target database before submitting it again.** MySQL and MariaDB commit implicitly at DDL, so the rollback does not undo statements that ran before the failure, and running them again would apply them twice. The setting covers every metadata lock of the write session, so a write blocked by another session's schema change or backup lock now fails the same way. Read requests are unchanged.
+
 ## [0.4.2] - 2026-11-05
 
 ### Changed
