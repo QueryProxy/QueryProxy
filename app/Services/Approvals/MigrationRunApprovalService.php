@@ -142,6 +142,8 @@ class MigrationRunApprovalService
                 'channel' => $channel,
             ]);
         });
+
+        ApprovalNotifier::runCancelled($run);
     }
 
     /**

@@ -241,6 +241,10 @@ class MigrationExecutor
             'kind' => $ctx->run->kind->value,
             'steps' => $ctx->run->steps()->count(),
         ]);
+
+        // Once per run (the transition above is conditional), and queued: chat
+        // neither holds up nor fails the migration.
+        $this->announce(fn () => ApprovalNotifier::runStarted($ctx->run));
     }
 
     /**

@@ -3,6 +3,7 @@
 namespace App\Services\Approvals;
 
 use App\Enums\TeamRole;
+use App\Jobs\AnnounceMigrationRunStarted;
 use App\Models\MigrationRun;
 use App\Models\MigrationTarget;
 use App\Models\QueryRequest;
@@ -17,6 +18,9 @@ use App\Notifications\QueryRequestReminder;
 use App\Notifications\QueryRequestStopped;
 use App\Notifications\QueryRequestSubmitted;
 use App\Services\Chat\ChatNotifier;
+use Closure;
+use Illuminate\Database\DatabaseTransactionRecord;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Notification;
 
 /**
@@ -151,7 +155,7 @@ class ApprovalNotifier
 
     /*
     |--------------------------------------------------------------------------
-    | Migration runs (ADR-031): in-app and e-mail; chat comes with the chat phase.
+    | Migration runs (ADR-031): in-app, e-mail and the team's chat channels.
     |--------------------------------------------------------------------------
     */
 
@@ -165,6 +169,8 @@ class ApprovalNotifier
             ->get();
 
         Notification::send($dbas, new MigrationRunSubmitted($run));
+
+        self::runChat(fn (ChatNotifier $chat) => $chat->runSubmitted($run));
     }
 
     /** The one-time "still pending" nudge: the team's DBAs and any admin who is a member of the team. */
@@ -179,6 +185,33 @@ class ApprovalNotifier
             ->get();
 
         Notification::send($reviewers, new MigrationRunSubmitted($run, reminder: true));
+
+        self::runChat(fn (ChatNotifier $chat) => $chat->runReminder($run));
+    }
+
+    /**
+     * Chat only: the buttons of the earlier message expired while the run is
+     * still pending, so the channels get the card again with new tokens.
+     */
+    public static function runCardRenewed(MigrationRun $run): void
+    {
+        self::runChat(fn (ChatNotifier $chat) => $chat->runCardRenewed($run));
+    }
+
+    /**
+     * Chat only: the run began to execute, so its card shows "running". Done by
+     * a queued job, so the caller, the migration worker, goes on to its target
+     * at once.
+     */
+    public static function runStarted(MigrationRun $run): void
+    {
+        AnnounceMigrationRunStarted::dispatch($run->id);
+    }
+
+    /** Chat only, as for a cancelled request: the Slack app card loses its buttons. */
+    public static function runCancelled(MigrationRun $run): void
+    {
+        self::runChat(fn (ChatNotifier $chat) => $chat->refreshRunCard($run));
     }
 
     /** Approved or rejected: the requester hears the decision. */
@@ -187,6 +220,8 @@ class ApprovalNotifier
         if (! $run->requester->trashed()) {
             $run->requester->notify(new MigrationRunDecided($run));
         }
+
+        self::runChat(fn (ChatNotifier $chat) => $chat->runDecided($run));
     }
 
     /** The run succeeded, failed or was stopped: the requester hears the outcome. */
@@ -195,6 +230,8 @@ class ApprovalNotifier
         if (! $run->requester->trashed()) {
             $run->requester->notify(new MigrationRunFinished($run));
         }
+
+        self::runChat(fn (ChatNotifier $chat) => $chat->runFinished($run));
     }
 
     /**
@@ -213,5 +250,27 @@ class ApprovalNotifier
         }
 
         Notification::send($recipients->unique('id')->values(), new MigrationTargetLocked($target, $run));
+    }
+
+    /**
+     * The chat side of a run event talks to Slack or Teams: never inside a
+     * transaction of the application database. Inside one it waits for the
+     * commit and is dropped with a rollback. ChatNotifier logs and swallows its
+     * own failures.
+     *
+     * Not DB::afterCommit(): that waits on the newest transaction of any
+     * connection, and a target's transaction can still be open when a run is
+     * reported as failed. Purging the target would drop the message with it.
+     *
+     * @param  Closure(ChatNotifier): void  $send
+     */
+    private static function runChat(Closure $send): void
+    {
+        $deliver = fn () => $send(app(ChatNotifier::class));
+
+        $open = app('db.transactions')->callbackApplicableTransactions()
+            ->last(fn (DatabaseTransactionRecord $transaction) => $transaction->connection === DB::getDefaultConnection());
+
+        $open === null ? $deliver() : $open->addCallback($deliver);
     }
 }
