@@ -126,10 +126,10 @@ class MigrationExecutor
         try {
             $this->machine->startTarget($target, $run);
 
-            $resume = $this->claim($step, $workerId, $timeout + self::LEASE_SLACK);
-            $claimed = $resume !== null;
+            $carried = $this->claim($step, $workerId, $timeout + self::LEASE_SLACK);
+            $claimed = $carried !== null;
 
-            if ($resume === null) {
+            if ($carried === null) {
                 return true;
             }
 
@@ -143,8 +143,7 @@ class MigrationExecutor
                 timeout: $timeout,
                 leaseSeconds: $timeout + self::LEASE_SLACK,
                 startedAt: hrtime(true),
-                carried: $resume['carried'],
-                earlierInDoubt: $resume['inDoubt'],
+                carried: $carried,
             ));
 
             return true;
@@ -163,14 +162,14 @@ class MigrationExecutor
      * a refused check, a target that cannot be reached, a dead worker), and a
      * later retry resumes after it.
      *
-     * @return array{carried: int, inDoubt: bool}|null null when the claim was lost
+     * @return int|null how many statements were carried over, null when the claim was lost
      *
      * @throws MigrationStepAbandoned
      */
-    private function claim(MigrationStep $step, string $workerId, int $leaseSeconds): ?array
+    private function claim(MigrationStep $step, string $workerId, int $leaseSeconds): ?int
     {
         return $this->appWrite(fn () => DB::transaction(
-            fn (): ?array => $this->machine->claimStep($step, $workerId, $leaseSeconds) ? MigrationResume::resume($step) : null,
+            fn (): ?int => $this->machine->claimStep($step, $workerId, $leaseSeconds) ? MigrationResume::resume($step) : null,
         ));
     }
 
@@ -444,7 +443,6 @@ class MigrationExecutor
             }
 
             $startedAt = hrtime(true);
-            $ctx->sent = true;
 
             try {
                 $affected = $this->sendStatement($db, $ctx->connection->driver, $sql);
@@ -871,23 +869,20 @@ class MigrationExecutor
 
     /**
      * "Not applied" says the target is unchanged. A step of a retry run can only
-     * say that when the attempt it retries left nothing there either: with
-     * statements carried over it is `partial`, and while the earlier attempt's
-     * outcome is in doubt and this one sent nothing, it stays `unknown`.
+     * say that when the attempts it retries left nothing there either: while an
+     * earlier one is in doubt the outcome stays `unknown`
+     * (MigrationResume::keepEarlierDoubt()), and with statements carried over it
+     * is `partial`.
      *
      * @return array{0: MigrationStepStatus, 1: string} the outcome to record and its message
+     *
+     * @throws MigrationStepAbandoned
      */
     private function withEarlierAttempt(MigrationStepContext $ctx, MigrationStepStatus $outcome, string $message): array
     {
-        if ($outcome !== MigrationStepStatus::NotApplied) {
-            return [$outcome, $message];
-        }
+        [$outcome, $message] = $this->appWrite(fn (): array => MigrationResume::keepEarlierDoubt($ctx->step, $outcome, $message, $ctx->connection, $this->canceller));
 
-        if ($ctx->earlierInDoubt && ! $ctx->sent) {
-            return [MigrationStepStatus::Unknown, $message.' What the earlier attempt left on the target is still not established.'];
-        }
-
-        if ($ctx->carried > 0) {
+        if ($outcome === MigrationStepStatus::NotApplied && $ctx->carried > 0) {
             return [MigrationStepStatus::Partial, $message." {$ctx->carried} statement(s) of an earlier attempt are already on the target."];
         }
 
@@ -909,13 +904,13 @@ class MigrationExecutor
         MigrationStatementStatus $failedAs = MigrationStatementStatus::Failed,
         bool $rolledBack = false,
     ): void {
-        [$outcome, $message] = $this->withEarlierAttempt($ctx, $outcome, $message);
-
-        if ($outcome === MigrationStepStatus::Unknown && $reason === MigrationLockReason::Failed) {
-            $reason = MigrationLockReason::Unknown;
-        }
-
         try {
+            [$outcome, $message] = $this->withEarlierAttempt($ctx, $outcome, $message);
+
+            if ($outcome === MigrationStepStatus::Unknown && $reason === MigrationLockReason::Failed) {
+                $reason = MigrationLockReason::Unknown;
+            }
+
             $settled = $this->appWrite(fn () => DB::transaction(function () use ($ctx, $outcome, $reason, $message, $failed, $failedAs, $rolledBack): bool {
                 $step = $ctx->step;
 
@@ -1018,10 +1013,10 @@ class MigrationExecutor
         bool $rolledBack = false,
         bool $clean = false,
     ): void {
-        [$outcome, $message] = $this->withEarlierAttempt($ctx, $outcome, $message);
-        $message = $this->errors->sanitize($message, $ctx->connection);
-
         try {
+            [$outcome, $message] = $this->withEarlierAttempt($ctx, $outcome, $message);
+            $message = $this->errors->sanitize($message, $ctx->connection);
+
             // null: the step was settled by someone else; true: the target is locked; false: it is ready again.
             $locked = $this->appWrite(fn () => DB::transaction(function () use ($ctx, $mode, $outcome, $message, $affected, $affectedAs, $rolledBack, $clean): ?bool {
                 $step = $ctx->step;

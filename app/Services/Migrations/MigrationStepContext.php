@@ -18,9 +18,6 @@ final class MigrationStepContext
     /** Statements whose "started" record was committed: any of them may have reached the target. */
     public int $recordedStatements = 0;
 
-    /** Whether this attempt has sent a statement of the migration to the target. */
-    public bool $sent = false;
-
     public function __construct(
         public readonly MigrationStep $step,
         public readonly MigrationRun $run,
@@ -33,8 +30,6 @@ final class MigrationStepContext
         public readonly int $startedAt,
         /** Statements an earlier attempt of a retried migration already put on the target. */
         public readonly int $carried = 0,
-        /** The retried attempt ended without anyone being able to say what it left. */
-        public readonly bool $earlierInDoubt = false,
     ) {}
 
     public function isRollback(): bool

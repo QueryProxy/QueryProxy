@@ -5,8 +5,10 @@ namespace App\Services\Migrations;
 use App\Enums\MigrationStatementStatus;
 use App\Enums\MigrationStepStatus;
 use App\Enums\MigrationTxMode;
+use App\Models\Connection;
 use App\Models\MigrationStatementExecution;
 use App\Models\MigrationStep;
+use App\Services\Execution\BackendCanceller;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -49,22 +51,68 @@ final class MigrationResume
     }
 
     /**
+     * A retry does not clear an earlier `unknown` (ADR-031). An error, a stop
+     * or a rollback in the retry describes only the retry, so whatever it would
+     * record short of `applied` stays `unknown`, and says so, until there is
+     * proof that no attempt left in doubt was applied. The executor and the
+     * reaper both read the rule here.
+     *
+     * @param  MigrationStepStatus  $outcome  what this attempt on its own would record
+     * @return array{0: MigrationStepStatus, 1: string} the outcome to record and its message
+     */
+    public static function keepEarlierDoubt(MigrationStep $step, MigrationStepStatus $outcome, string $message, ?Connection $connection, BackendCanceller $canceller): array
+    {
+        if ($outcome === MigrationStepStatus::Applied) {
+            return [$outcome, $message];
+        }
+
+        // Every attempt of the unbroken chain of `unknown` ones needs its own proof: a later one says nothing about an earlier.
+        for ($attempt = self::previousStep($step); $attempt?->status === MigrationStepStatus::Unknown; $attempt = self::previousStep($attempt)) {
+            if (! self::provenNotApplied($attempt, $connection, $canceller)) {
+                return [MigrationStepStatus::Unknown, $message.' What the earlier attempt left on the target is still not established.'];
+            }
+        }
+
+        return [$outcome, $message];
+    }
+
+    /**
+     * Whether an attempt is known to have applied nothing of its own. A
+     * statement is recorded before it is sent, so an attempt without a record
+     * sent none. Otherwise only the target can say: a PostgreSQL transaction it
+     * reports as aborted never committed.
+     */
+    private static function provenNotApplied(MigrationStep $attempt, ?Connection $connection, BackendCanceller $canceller): bool
+    {
+        $previous = self::previousStep($attempt);
+        $carried = $previous === null ? 0 : self::resumablePrefix($previous);
+
+        if (MigrationStatementExecution::query()->where('step_id', $attempt->id)->where('ordinal', '>', $carried)->doesntExist()) {
+            return true;
+        }
+
+        return $attempt->pg_xid !== null
+            && $connection !== null
+            && $canceller->transactionStatus($connection, $attempt->pg_xid) === BackendCanceller::XACT_ABORTED;
+    }
+
+    /**
      * Carry over into the step what the attempt it retries put on the target.
      *
-     * @return array{carried: int, inDoubt: bool} statements carried over, and whether the retried attempt ended `unknown`
+     * @return int how many statements were carried over
      */
-    public static function resume(MigrationStep $step): array
+    public static function resume(MigrationStep $step): int
     {
         $previous = self::previousStep($step);
 
         if ($previous === null) {
-            return ['carried' => 0, 'inDoubt' => false];
+            return 0;
         }
 
         $prefix = self::resumablePrefix($previous);
         self::carryOver($previous, $step, $prefix);
 
-        return ['carried' => $prefix, 'inDoubt' => $previous->status === MigrationStepStatus::Unknown];
+        return $prefix;
     }
 
     /** How many statements of the step's attempt a retry does not run again: none when it was one transaction. */

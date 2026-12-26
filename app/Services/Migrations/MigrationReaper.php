@@ -20,6 +20,7 @@ use App\Services\Approvals\ApprovalNotifier;
 use App\Services\Execution\BackendCanceller;
 use App\Services\Migrations\Contracts\DispatchesMigrationSteps;
 use App\Services\Sql\SqlInspector;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -53,6 +54,10 @@ use Throwable;
  *    records are the proof), or there are none (not_applied).
  *  - A rollback step that is proved applied also takes its migration out of the
  *    ledger, as the worker would have.
+ *  - A step of a retry run whose earlier attempt ended `unknown` stays `unknown`
+ *    instead of not_applied or partial, until there is proof that the earlier
+ *    attempt was not applied (MigrationResume::keepEarlierDoubt()). A commit of
+ *    the retry proved by pg_xact_status is applied all the same.
  *
  * Whatever the outcome, the run ends failed and the target is locked, even when
  * the step is proved applied: the remaining migrations did not run, and a person
@@ -293,11 +298,53 @@ class MigrationReaper
     }
 
     /**
-     * @return array{outcome: MigrationStepStatus, reason: MigrationLockReason, message: string|null, xid: string|null, proof: string|null, started: MigrationStatementExecution|null}|null null: ask again next minute
+     * What this attempt shows, read against the attempt it retries. `rolledBack`
+     * speaks of this attempt's own transaction, whatever is then said of the step.
+     *
+     * @return array{outcome: MigrationStepStatus, reason: MigrationLockReason, message: string|null, xid: string|null, proof: string|null, started: MigrationStatementExecution|null, rolledBack: bool}|null null: ask again next minute
      */
     private function decide(MigrationStep $step, MigrationRun $run, ?Connection $connection, ?MigrationTxMode $mode): ?array
     {
         $statements = MigrationStatementExecution::query()->where('step_id', $step->id)->orderBy('ordinal')->get();
+        $verdict = $this->classify($step, $run, $connection, $mode, $statements);
+
+        if ($verdict === null) {
+            return null;
+        }
+
+        $rolledBack = $mode === MigrationTxMode::Transactional && $verdict['outcome'] === MigrationStepStatus::NotApplied;
+
+        return [...$this->withEarlierAttempt($step, $connection, $verdict), 'rolledBack' => $rolledBack];
+    }
+
+    /**
+     * @param  array{outcome: MigrationStepStatus, reason: MigrationLockReason, message: string|null, xid: string|null, proof: string|null, started: MigrationStatementExecution|null}  $verdict
+     * @return array{outcome: MigrationStepStatus, reason: MigrationLockReason, message: string|null, xid: string|null, proof: string|null, started: MigrationStatementExecution|null}
+     */
+    private function withEarlierAttempt(MigrationStep $step, ?Connection $connection, array $verdict): array
+    {
+        // Only an applied verdict comes without a message, and no earlier doubt changes that one.
+        if ($verdict['message'] === null) {
+            return $verdict;
+        }
+
+        [$outcome, $message] = MigrationResume::keepEarlierDoubt($step, $verdict['outcome'], $verdict['message'], $connection, $this->canceller);
+
+        if ($message === $verdict['message']) {
+            return $verdict;
+        }
+
+        return [...$verdict, 'outcome' => $outcome, 'reason' => MigrationLockReason::Unknown, 'message' => $message];
+    }
+
+    /**
+     * What this attempt alone shows.
+     *
+     * @param  Collection<int, MigrationStatementExecution>  $statements
+     * @return array{outcome: MigrationStepStatus, reason: MigrationLockReason, message: string|null, xid: string|null, proof: string|null, started: MigrationStatementExecution|null}|null null: ask again next minute
+     */
+    private function classify(MigrationStep $step, MigrationRun $run, ?Connection $connection, ?MigrationTxMode $mode, Collection $statements): ?array
+    {
         $started = $statements->first(fn (MigrationStatementExecution $statement) => $statement->status === MigrationStatementStatus::Started);
         $succeeded = $statements->filter(fn (MigrationStatementExecution $statement) => $statement->status === MigrationStatementStatus::Succeeded)->count();
         $note = $this->concurrentlyNote($step, $run);
@@ -363,7 +410,7 @@ class MigrationReaper
      * statements, run, target, slot and audit together. False when the step had
      * already been settled by someone else.
      *
-     * @param  array{outcome: MigrationStepStatus, reason: MigrationLockReason, message: string|null, xid: string|null, proof: string|null, started?: MigrationStatementExecution|null}  $decision
+     * @param  array{outcome: MigrationStepStatus, reason: MigrationLockReason, message: string|null, xid: string|null, proof: string|null, started: MigrationStatementExecution|null, rolledBack: bool}  $decision
      */
     private function write(MigrationStep $step, MigrationRun $run, ?MigrationTarget $target, ?Connection $connection, array $decision, string $session, string $source, ?MigrationTxMode $mode): bool
     {
@@ -382,7 +429,7 @@ class MigrationReaper
                 return false;
             }
 
-            $this->settleStatements($step, $outcome, $mode);
+            $this->settleStatements($step, $decision['rolledBack']);
 
             if ($outcome === MigrationStepStatus::Applied && $run->kind === MigrationRunKind::Rollback) {
                 $this->takeOutOfLedger($step);
@@ -427,29 +474,27 @@ class MigrationReaper
         }
     }
 
-    /** Statement records follow the step: inside a transaction that was rolled back nothing "succeeded", and a statement that was running is unknown. */
-    private function settleStatements(MigrationStep $step, MigrationStepStatus $outcome, ?MigrationTxMode $mode): void
+    /** Statement records follow this attempt: inside a transaction that was rolled back nothing "succeeded", otherwise a statement that was running is unknown. */
+    private function settleStatements(MigrationStep $step, bool $rolledBack): void
     {
         $statements = MigrationStatementExecution::query()->where('step_id', $step->id)->get();
 
         foreach ($statements as $statement) {
             if ($statement->status === MigrationStatementStatus::Started) {
-                $to = $outcome === MigrationStepStatus::NotApplied && $mode === MigrationTxMode::Transactional
-                    ? MigrationStatementStatus::RolledBack
-                    : MigrationStatementStatus::Unknown;
+                $to = $rolledBack ? MigrationStatementStatus::RolledBack : MigrationStatementStatus::Unknown;
 
                 $this->machine->transitionStatement($statement, MigrationStatementStatus::Started, $to);
 
                 continue;
             }
 
-            if ($statement->status === MigrationStatementStatus::Succeeded && $outcome === MigrationStepStatus::NotApplied && $mode === MigrationTxMode::Transactional) {
+            if ($statement->status === MigrationStatementStatus::Succeeded && $rolledBack) {
                 $this->machine->transitionStatement($statement, MigrationStatementStatus::Succeeded, MigrationStatementStatus::RolledBack);
             }
         }
     }
 
-    /** @param  array{outcome: MigrationStepStatus, reason: MigrationLockReason, message: string|null, xid: string|null, proof: string|null, started?: MigrationStatementExecution|null}  $decision */
+    /** @param  array{outcome: MigrationStepStatus, reason: MigrationLockReason, message: string|null, xid: string|null, proof: string|null, started: MigrationStatementExecution|null, rolledBack: bool}  $decision */
     private function audit(MigrationStep $step, MigrationRun $run, ?Connection $connection, array $decision, string $session, string $source, ?MigrationTxMode $mode): void
     {
         $outcome = $decision['outcome'];
@@ -482,7 +527,7 @@ class MigrationReaper
                 'xid' => $decision['xid'],
             ], system: true);
         } elseif ($outcome === MigrationStepStatus::Unknown) {
-            $unknown = $decision['started'] ?? null;
+            $unknown = $decision['started'];
 
             audit()->record(AuditEvent::MigrationStepUnknown, team: $team, connection: $connection, metadata: [
                 ...$detail,

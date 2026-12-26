@@ -1,9 +1,11 @@
 <?php
 
+use App\Enums\DbDriver;
 use App\Enums\MigrationLockReason;
 use App\Enums\MigrationRunStatus;
 use App\Enums\MigrationStatementStatus;
 use App\Enums\MigrationStepStatus;
+use App\Enums\MigrationStopMode;
 use App\Enums\MigrationTargetState;
 use App\Enums\MigrationTxMode;
 use App\Jobs\ApplyMigrationStep;
@@ -13,14 +15,22 @@ use App\Models\MigrationStatementExecution;
 use App\Models\MigrationStep;
 use App\Notifications\MigrationRunFinished;
 use App\Notifications\MigrationTargetLocked;
+use App\Services\Approvals\MigrationRunApprovalService;
+use App\Services\Connections\DynamicConnectionFactory;
 use App\Services\Execution\BackendCanceller;
+use App\Services\Execution\TargetSession;
 use App\Services\Migrations\ConnectionMigrationSlot;
 use App\Services\Migrations\InvalidMigrationTransition;
+use App\Services\Migrations\MigrationChecksum;
+use App\Services\Migrations\MigrationExecutor;
 use App\Services\Migrations\MigrationLedger;
 use App\Services\Migrations\MigrationReaper;
+use App\Services\Migrations\MigrationResume;
+use App\Services\Migrations\MigrationRunService;
 use App\Services\Migrations\MigrationStateMachine;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Support\Facades\Notification;
+use Tests\Support\MigrationLocks;
 use Tests\Support\MigrationRunWorld;
 
 /*
@@ -524,6 +534,249 @@ test('failed() never throws, whatever the target does', function () {
 
     expect($step->fresh()->status)->toBe(MigrationStepStatus::Running);
 });
+
+// --- a retry of an attempt that ended in doubt -----------------------------------
+
+/**
+ * Make $run a retry of an attempt at the first migration that ended $status,
+ * with $succeeded statements done and the next one recorded as in doubt, and
+ * carry the prefix over into $step as the claim does.
+ */
+function retrying(MigrationRunWorld $world, MigrationRun $run, MigrationStep $step, MigrationStepStatus $status, int $succeeded = 0): MigrationStep
+{
+    $earlier = MigrationRun::factory()->create([
+        'project_id' => $world->project->id,
+        'connection_id' => $world->connection->id,
+        'status' => MigrationRunStatus::Failed,
+        'finished_at' => now()->subDay(),
+    ]);
+    $previous = MigrationStep::factory()->create([
+        'run_id' => $earlier->id,
+        'migration_id' => $step->migration_id,
+        'sequence' => 1,
+        'tx_mode' => $step->tx_mode,
+        'status' => $status,
+    ]);
+
+    for ($ordinal = 1; $ordinal <= $succeeded; $ordinal++) {
+        statementOf($previous, $ordinal, MigrationStatementStatus::Succeeded);
+    }
+
+    statementOf($previous, $succeeded + 1, $status === MigrationStepStatus::Unknown ? MigrationStatementStatus::Unknown : MigrationStatementStatus::Failed);
+
+    $run->forceFill(['retry_of_run_id' => $earlier->id])->save();
+    MigrationResume::resume($step->fresh());
+
+    return $previous;
+}
+
+test('a retry of an unknown attempt that died before sending a statement stays unknown', function (int $prefix) {
+    [$world, $run, $step] = orphanedStep([], 'mysql', MigrationTxMode::PerStatement);
+    $world->migrations[1]->forceFill(['up_sql' => 'ALTER TABLE t ADD COLUMN a INT; ALTER TABLE t ADD COLUMN b INT'])->save();
+    retrying($world, $run, $step, MigrationStepStatus::Unknown, $prefix);
+
+    $this->canceller->shouldReceive('sessionExists')->andReturnFalse();
+
+    reap();
+
+    $target = $world->target->fresh();
+
+    expect($step->fresh()->status)->toBe(MigrationStepStatus::Unknown)
+        ->and($step->fresh()->error_message)->toContain('earlier attempt')
+        ->and($step->fresh()->statements->count())->toBe($prefix)
+        ->and($target->state)->toBe(MigrationTargetState::Locked)
+        ->and($target->locked_reason)->toBe(MigrationLockReason::Unknown)
+        ->and($target->locked_step_id)->toBe($step->id)
+        ->and(AuditLog::where('action', 'migration_run.step_unknown')->sole()->metadata['applied_statements'])->toBe($prefix);
+})->with(['without a prefix' => [0], 'with a prefix' => [1]]);
+
+test('a PostgreSQL retry of an unknown attempt stays unknown while the target has answered no statement', function (?string $xid, bool $recorded) {
+    [$world, $run, $step] = orphanedStep(['pg_xid' => $xid]);
+    retrying($world, $run, $step, MigrationStepStatus::Unknown);
+
+    if ($recorded) {
+        statementOf($step, 1, MigrationStatementStatus::Started);
+    }
+
+    $this->canceller->shouldReceive('sessionExists')->andReturnFalse();
+
+    if ($xid !== null) {
+        $this->canceller->shouldReceive('transactionStatus')->once()->andReturn(BackendCanceller::XACT_ABORTED);
+    }
+
+    reap();
+
+    expect($step->fresh()->status)->toBe(MigrationStepStatus::Unknown)
+        ->and($step->fresh()->error_message)->toContain('earlier attempt')
+        // The record speaks of this attempt, and its transaction is known to be rolled back.
+        ->and($step->fresh()->statements->pluck('status.value')->all())->toBe($recorded ? ['rolled_back'] : [])
+        ->and($world->target->fresh()->locked_reason)->toBe(MigrationLockReason::Unknown);
+})->with([
+    'before BEGIN' => [null, false],
+    'before the first intent' => ['4900', false],
+    'with an intent only' => ['4901', true],
+]);
+
+test('R3: a failed job of a retry keeps the earlier attempt in doubt', function () {
+    [$world, $run, $step] = orphanedStep(
+        ['worker_id' => ApplyMigrationStep::workerId(), 'heartbeat_at' => now(), 'lease_expires_at' => now()->addHour()],
+        'mysql',
+        MigrationTxMode::PerStatement,
+    );
+    $world->migrations[1]->forceFill(['up_sql' => 'ALTER TABLE t ADD COLUMN a INT; ALTER TABLE t ADD COLUMN b INT'])->save();
+    retrying($world, $run, $step, MigrationStepStatus::Unknown, 1);
+
+    $this->canceller->shouldReceive('sessionExists')->andReturnFalse();
+
+    (new ApplyMigrationStep($step))->failed(new RuntimeException('timed out'));
+
+    expect($step->fresh()->status)->toBe(MigrationStepStatus::Unknown)
+        ->and($world->target->fresh()->state)->toBe(MigrationTargetState::Locked)
+        ->and(AuditLog::where('action', 'migration_run.step_unknown')->sole()->metadata['settled_by'])->toBe('job_failed');
+});
+
+test('a retry of an attempt that was not in doubt is classified as before', function (MigrationStepStatus $earlier, int $prefix, MigrationStepStatus $outcome) {
+    [$world, $run, $step] = orphanedStep([], 'mysql', MigrationTxMode::PerStatement);
+    $world->migrations[1]->forceFill(['up_sql' => 'ALTER TABLE t ADD COLUMN a INT; ALTER TABLE t ADD COLUMN b INT'])->save();
+    retrying($world, $run, $step, $earlier, $prefix);
+
+    $this->canceller->shouldReceive('sessionExists')->andReturnFalse();
+
+    reap();
+
+    expect($step->fresh()->status)->toBe($outcome)
+        ->and($step->fresh()->error_message)->not->toContain('earlier attempt')
+        ->and($world->target->fresh()->locked_reason)->toBe(MigrationLockReason::Interrupted);
+})->with([
+    'not applied' => [MigrationStepStatus::NotApplied, 0, MigrationStepStatus::NotApplied],
+    'partial' => [MigrationStepStatus::Partial, 1, MigrationStepStatus::Partial],
+]);
+
+test('a statement the retry got an answer for does not clear the earlier doubt, and the next retry still resumes after it', function () {
+    [$world, $run, $step] = orphanedStep([], 'mysql', MigrationTxMode::PerStatement);
+    $world->migrations[1]->forceFill(['up_sql' => 'ALTER TABLE t ADD COLUMN a INT; ALTER TABLE t ADD COLUMN b INT; ALTER TABLE t ADD COLUMN c INT'])->save();
+    retrying($world, $run, $step, MigrationStepStatus::Unknown, 1);
+    statementOf($step, 2, MigrationStatementStatus::Succeeded);
+
+    $this->canceller->shouldReceive('sessionExists')->andReturnFalse();
+
+    reap();
+
+    expect($step->fresh()->status)->toBe(MigrationStepStatus::Unknown)
+        ->and($step->fresh()->error_message)->toContain('2 statement(s) took effect', 'earlier attempt')
+        ->and(MigrationResume::resumablePrefix($step->fresh()))->toBe(2);
+});
+
+test('a retry proved committed by pg_xact_status is applied whatever the earlier attempt left', function () {
+    [$world, $run, $step] = orphanedStep(['pg_xid' => '4902']);
+    retrying($world, $run, $step, MigrationStepStatus::Unknown);
+
+    $this->canceller->shouldReceive('sessionExists')->andReturnFalse();
+    $this->canceller->shouldReceive('transactionStatus')->once()->with(Mockery::any(), '4902')->andReturn(BackendCanceller::XACT_COMMITTED);
+
+    reap();
+
+    expect($step->fresh()->status)->toBe(MigrationStepStatus::Applied)
+        ->and($step->fresh()->error_message)->toBeNull();
+});
+
+test('only the target saying the earlier transaction aborted lifts the doubt', function (?string $answer, MigrationStepStatus $outcome) {
+    [$world, $run, $step] = orphanedStep(['pg_xid' => '4911']);
+    $previous = retrying($world, $run, $step, MigrationStepStatus::Unknown);
+    $previous->forceFill(['pg_xid' => '4910'])->save();
+
+    $this->canceller->shouldReceive('sessionExists')->andReturnFalse();
+    $this->canceller->shouldReceive('transactionStatus')->once()->with(Mockery::any(), '4911')->andReturn(BackendCanceller::XACT_ABORTED);
+    $this->canceller->shouldReceive('transactionStatus')->once()->with(Mockery::any(), '4910')->andReturn($answer);
+
+    reap();
+
+    expect($step->fresh()->status)->toBe($outcome)
+        ->and(str_contains((string) $step->fresh()->error_message, 'earlier attempt'))->toBe($outcome === MigrationStepStatus::Unknown);
+})->with([
+    'aborted' => [BackendCanceller::XACT_ABORTED, MigrationStepStatus::NotApplied],
+    'committed' => [BackendCanceller::XACT_COMMITTED, MigrationStepStatus::Unknown],
+    'in progress' => [BackendCanceller::XACT_IN_PROGRESS, MigrationStepStatus::Unknown],
+    'no longer known' => [BackendCanceller::XACT_UNKNOWN, MigrationStepStatus::Unknown],
+    'cannot be asked' => [null, MigrationStepStatus::Unknown],
+]);
+
+test('every unknown attempt behind a retry needs its own proof, and one that recorded nothing sent nothing', function (bool $firstRecorded, ?string $answer, MigrationStepStatus $outcome) {
+    [$world, $run, $step] = orphanedStep(['pg_xid' => null]);
+
+    // First attempt, then a retry of it that ended `unknown` without a record of its own, then this one.
+    $first = retrying($world, $run, $step, MigrationStepStatus::Unknown);
+    $first->forceFill(['pg_xid' => '4920'])->save();
+
+    if (! $firstRecorded) {
+        $first->statements()->delete();
+    }
+
+    $second = MigrationStep::factory()->create([
+        'run_id' => MigrationRun::factory()->create([
+            'project_id' => $world->project->id,
+            'connection_id' => $world->connection->id,
+            'status' => MigrationRunStatus::Failed,
+            'retry_of_run_id' => $first->run_id,
+        ])->id,
+        'migration_id' => $step->migration_id,
+        'sequence' => 1,
+        'tx_mode' => MigrationTxMode::Transactional,
+        'status' => MigrationStepStatus::Unknown,
+    ]);
+    $run->forceFill(['retry_of_run_id' => $second->run_id])->save();
+
+    $this->canceller->shouldReceive('sessionExists')->andReturnFalse();
+    $this->canceller->shouldReceive('transactionStatus')->times($firstRecorded ? 1 : 0)->andReturn($answer);
+
+    reap();
+
+    expect($step->fresh()->status)->toBe($outcome);
+})->with([
+    'the first one unproven' => [true, BackendCanceller::XACT_UNKNOWN, MigrationStepStatus::Unknown],
+    'the first one aborted' => [true, BackendCanceller::XACT_ABORTED, MigrationStepStatus::NotApplied],
+    'nothing ever recorded' => [false, null, MigrationStepStatus::NotApplied],
+]);
+
+test('the executor reads the same rule when a retry is stopped or fails at its first own statement', function (string $how, MigrationStepStatus $earlier, MigrationStatementStatus $second, MigrationStepStatus $outcome) {
+    $world = MigrationRunWorld::make(1);
+    $world->connection->forceFill(['driver' => DbDriver::Mysql])->save();
+    $migration = $world->migrations[1];
+    $migration->forceFill(['up_sql' => 'INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)', 'tx_mode' => MigrationTxMode::PerStatement]);
+    $migration->forceFill(['checksum' => MigrationChecksum::ofMigration($migration)])->save();
+
+    MigrationLocks::lock($world, $earlier, toSequence: 1, statements: [1 => MigrationStatementStatus::Succeeded, 2 => $second]);
+    $retry = app(MigrationRunService::class)->requestRetry($world->target, $world->dba);
+    app(MigrationRunApprovalService::class)->approve($retry, $world->otherDba);
+    $step = $retry->steps()->first();
+
+    // A target session that has no table `t`: a statement that does reach it fails.
+    config(['database.connections.stand_in_target' => ['driver' => 'sqlite', 'database' => ':memory:']]);
+    $this->partialMock(DynamicConnectionFactory::class, fn ($mock) => $mock->shouldReceive('configure')->once()->andReturn('stand_in_target'));
+    $this->mock(TargetSession::class, function ($mock) {
+        $mock->shouldReceive('assertMigrationSessionSafe', 'applyMigrationLimits');
+    });
+    $this->canceller->shouldReceive('identify')->andReturnNull();
+
+    // A stop arrives once the intent for statement 2 is recorded, and before the statement would be sent.
+    MigrationStatementExecution::created(function (MigrationStatementExecution $statement) use ($retry, $how) {
+        if ($how === 'stopped' && $statement->status === MigrationStatementStatus::Started) {
+            MigrationRun::query()->whereKey($retry->id)->update(['stop_requested_at' => now(), 'stop_mode' => MigrationStopMode::AfterStatement]);
+        }
+    });
+
+    app(MigrationExecutor::class)->execute($step, 'worker');
+
+    expect($step->fresh()->status)->toBe($outcome)
+        ->and($step->fresh()->statements->pluck('status.value')->all())->toBe(['succeeded', $how === 'stopped' ? 'cancelled' : 'failed'])
+        ->and(str_contains($step->fresh()->error_message, 'What the earlier attempt left'))->toBe($outcome === MigrationStepStatus::Unknown)
+        ->and($retry->fresh()->status)->toBe($how === 'stopped' ? MigrationRunStatus::Stopped : MigrationRunStatus::Failed)
+        ->and($world->target->fresh()->state)->toBe(MigrationTargetState::Locked)
+        ->and($world->target->fresh()->locked_step_id)->toBe($step->id);
+})->with(['stopped', 'failed'])->with([
+    'the earlier attempt unknown' => [MigrationStepStatus::Unknown, MigrationStatementStatus::Unknown, MigrationStepStatus::Unknown],
+    'the earlier attempt partial' => [MigrationStepStatus::Partial, MigrationStatementStatus::Failed, MigrationStepStatus::Partial],
+]);
 
 // --- R4: the chain broke ---------------------------------------------------------
 
