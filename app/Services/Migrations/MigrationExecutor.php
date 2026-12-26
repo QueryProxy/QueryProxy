@@ -28,6 +28,7 @@ use Illuminate\Database\LostConnectionException;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use PDO;
 use PDOException;
 use Throwable;
 
@@ -52,6 +53,9 @@ use Throwable;
  *    stored before the first statement, so an interrupted COMMIT can be settled
  *    afterwards. Everything else runs statement by statement, each statement
  *    sent on its own.
+ *  - Statements go through a server-side prepare, where the server refuses a
+ *    second command. A PostgreSQL statement that needs "?" as an operator is
+ *    the one exception (sendStatement()).
  *  - One migration at a time per connection (ConnectionMigrationSlot).
  *  - An outcome that cannot be written (application database down, claim lost,
  *    COMMIT not acknowledged) is abandoned, not guessed: the records stay where
@@ -439,7 +443,7 @@ class MigrationExecutor
             $ctx->sent = true;
 
             try {
-                $affected = $db->affectingStatement($sql);
+                $affected = $this->sendStatement($db, $ctx->connection->driver, $sql);
             } catch (Throwable $e) {
                 $this->failOnStatement($ctx, $txMode, $db, $execution, $ordinal, $sql, $e);
 
@@ -480,6 +484,118 @@ class MigrationExecutor
         }
 
         $this->settleApplied($ctx, $txMode, count($statements));
+    }
+
+    /**
+     * Send one migration statement and return the number of rows it affected.
+     *
+     * The server-side prepare is the normal path: the server refuses a second
+     * command in it, however it reads the text. But a migration carries no
+     * parameters, and behind that prepare PDO takes a "?" outside a literal or
+     * a comment for one, which breaks the jsonb operators of PostgreSQL. Only
+     * such a statement may go as written (emulated prepare without bindings),
+     * see isSentAsWritten(). MySQL and MariaDB have no "?" operator and always
+     * prepare (PDO itself sends CREATE TRIGGER and the like as written).
+     *
+     * PDO reads the text on both paths: "??" outside a literal or a comment (a
+     * dollar-quoted body counts as outside) arrives as "?", and a statement
+     * with both a "?" and what PDO takes for a ":name" parameter (the slice
+     * a[:2], for one) is not sent; it fails with HY093.
+     */
+    private function sendStatement(DatabaseConnection $db, DbDriver $driver, string $sql): int
+    {
+        if ($driver !== DbDriver::Pgsql || ! $this->isSentAsWritten($db, $sql)) {
+            return $db->affectingStatement($sql);
+        }
+
+        $pdo = $db->getPdo();
+        $pdo->setAttribute(PDO::ATTR_EMULATE_PREPARES, true);
+
+        try {
+            return $db->affectingStatement($sql);
+        } finally {
+            $pdo->setAttribute(PDO::ATTR_EMULATE_PREPARES, false);
+        }
+    }
+
+    /**
+     * Sent as written, every command the server finds in the message runs. So
+     * all of this has to hold: the statement cannot be prepared because of a
+     * "?", its text is one statement, and the server says that right now it
+     * reads text the way that check does. The server is asked last, directly
+     * before the send.
+     */
+    private function isSentAsWritten(DatabaseConnection $db, string $sql): bool
+    {
+        return str_contains($sql, '?')
+            && $this->readsAsParameter($db->getPdo(), $sql)
+            && $this->isSinglePgsqlStatement($sql)
+            && $this->sessionReadsUtf8Text($db);
+    }
+
+    /**
+     * Whether PDO makes a parameter out of part of this text, asked of PDO so
+     * that it is the reading of the PHP version at hand. Nothing is sent: the
+     * server-side prepare happens at execute(). A position no text reaches can
+     * be bound only when PDO found no parameter; otherwise the bind is refused.
+     */
+    private function readsAsParameter(PDO $pdo, string $sql): bool
+    {
+        try {
+            return ! $pdo->prepare($sql, [PDO::ATTR_EMULATE_PREPARES => false])->bindValue(65535, null);
+        } catch (PDOException) {
+            return true;
+        }
+    }
+
+    /**
+     * Whether the server takes the next message as UTF-8 without converting it,
+     * and a "\" in a plain string as itself. Any earlier statement may have
+     * changed the session, in ways its text does not show, and under another
+     * encoding some bytes turn into "\" on the server, so only the server can
+     * answer. It is asked with SHOW, a command of its own: a function, operator
+     * or cast could have been replaced by the target account, which would then
+     * give the answer itself. A failed read throws and any other value answers
+     * false; either way nothing is sent as written.
+     */
+    private function sessionReadsUtf8Text(DatabaseConnection $db): bool
+    {
+        return $db->scalar('SHOW client_encoding', [], false) === 'UTF8'
+            && $db->scalar('SHOW server_encoding', [], false) === 'UTF8'
+            && $db->scalar('SHOW standard_conforming_strings', [], false) === 'on';
+    }
+
+    /**
+     * Whether PostgreSQL, reading UTF-8 (sessionReadsUtf8Text()), can only take
+     * this text as one statement: it holds no ";" outside comments, strings,
+     * quoted identifiers and dollar-quoted bodies, told apart the way
+     * PostgreSQL does it. This does not rely on the guard's splitter, which
+     * reads some of them differently. Where the reading is not certain the
+     * answer is false.
+     */
+    private function isSinglePgsqlStatement(string $sql): bool
+    {
+        if (! str_contains($sql, ';')) {
+            return true;
+        }
+
+        // The last branch takes whole words, so that neither the "$" of a name such as a$b$ opens a dollar
+        // quote nor the last "e" of a name starts an E'...' string. A plain string is matched only without a
+        // "\": what it means there depends on standard_conforming_strings.
+        $code = preg_replace(<<<'REGEX'
+            ~
+                -- [^\r\n]*+
+              | (?<comment> /\* (?: (?&comment) | (?! /\* | \*/ ) . )*+ \*/ )
+              | [eE] ' (?: [^'\\]++ | \\. | '' )*+ '
+              | ' [^'\\]*+ '
+              | " [^"]*+ "
+              | (?<quote> \$ (?: [A-Za-z_\x80-\xff] [A-Za-z0-9_\x80-\xff]*+ )? \$ ) .*? \k<quote>
+              | [A-Za-z_\x80-\xff] [A-Za-z0-9_$\x80-\xff]*+
+            ~sx
+            REGEX, ' ', $sql);
+
+        // A quote that is left opens a string that does not end, or a plain one with a "\".
+        return $code !== null && strpbrk($code, ";'") === false;
     }
 
     /**
