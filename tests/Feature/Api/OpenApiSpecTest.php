@@ -1,5 +1,14 @@
 <?php
 
+use App\Enums\DbDriver;
+use App\Enums\MigrationLockReason;
+use App\Enums\MigrationRunKind;
+use App\Enums\MigrationRunStatus;
+use App\Enums\MigrationStepStatus;
+use App\Enums\MigrationStopMode;
+use App\Enums\MigrationTargetState;
+use App\Enums\MigrationTxMode;
+use App\Enums\ProjectMigrationStatus;
 use App\Enums\QueryRequestStatus;
 use App\Http\Resources\Api\V1\ConnectionResource;
 use App\Http\Resources\Api\V1\QueryRequestResource;
@@ -9,6 +18,8 @@ use Illuminate\Routing\Route as LaravelRoute;
 use Illuminate\Support\Facades\Route;
 use Symfony\Component\Yaml\Yaml;
 use Tests\Support\ApiWorld;
+use Tests\Support\MigrationLocks;
+use Tests\Support\MigrationRunWorld;
 
 function openApiSpec(): array
 {
@@ -147,4 +158,107 @@ test('the status enum of the specification is the status enum of the application
     $enum = openApiSpec()['components']['schemas']['QueryRequest']['properties']['status']['enum'];
 
     expect($enum)->toEqualCanonicalizing(array_column(QueryRequestStatus::cases(), 'value'));
+});
+
+/** The properties and required fields of a schema, those of its `allOf` parts included. */
+function schemaFields(array $schema): array
+{
+    $fields = ['properties' => [], 'required' => []];
+
+    foreach ($schema['allOf'] ?? [$schema] as $part) {
+        if (isset($part['$ref'])) {
+            $part = openApiSpec()['components']['schemas'][basename($part['$ref'])];
+        }
+
+        $part = isset($part['allOf']) ? schemaFields($part) : $part;
+        $fields['properties'] += $part['properties'];
+        $fields['required'] = array_merge($fields['required'], $part['required']);
+    }
+
+    return $fields;
+}
+
+/** The value has exactly the fields of the schema, all of them required. */
+function expectShape(array $value, array $schema): void
+{
+    $fields = schemaFields($schema);
+
+    expect(array_keys($value))->toEqualCanonicalizing(array_keys($fields['properties']))
+        ->and($fields['required'])->toEqualCanonicalizing(array_keys($fields['properties']));
+}
+
+test('the only operations on migrations that change anything request a run or decide on one', function () {
+    $writes = array_filter(
+        array_keys(apiRoutes()),
+        fn (string $key) => str_contains($key, '/migration') && ! str_starts_with($key, 'GET '),
+    );
+
+    expect(array_values($writes))->toEqualCanonicalizing([
+        'POST /api/v1/migration-projects/{}/targets/{}/runs',
+        'POST /api/v1/migration-runs/{}/approve',
+        'POST /api/v1/migration-runs/{}/reject',
+    ]);
+});
+
+test('the migration schemas list exactly the fields the resources return', function () {
+    config()->set('queryproxy.migrations.enabled', true);
+    $world = MigrationRunWorld::make();
+    [$failed] = MigrationLocks::lock($world, MigrationStepStatus::Partial);
+    MigrationLocks::applyThrough(MigrationRunWorld::make(), 1);
+    $token = ApiWorld::token($world->dba);
+    $schemas = openApiSpec()['components']['schemas'];
+    $project = '/api/v1/migration-projects/'.$world->project->id;
+
+    $list = ApiWorld::as($token)->getJson('/api/v1/migration-projects')->assertOk()->json('data');
+    expectShape($list[0], $schemas['MigrationProject']);
+
+    $detail = ApiWorld::as($token)->getJson($project)->assertOk()->json('data');
+    expectShape($detail, $schemas['MigrationProjectDetail']);
+    expectShape($detail['targets'][0], $schemas['MigrationTarget']);
+    expectShape($detail['migrations'][0], $schemas['ProjectMigration']);
+
+    $target = ApiWorld::as($token)->getJson($project.'/targets/'.$world->connection->id)->assertOk()->json('data');
+    $targetFields = schemaFields($schemas['MigrationTargetStatus']);
+    expectShape($target, $schemas['MigrationTargetStatus']);
+    expectShape($target['locked_step'], $targetFields['properties']['locked_step']);
+    expectShape($target['pending'][0], $targetFields['properties']['pending']['items']);
+
+    $run = ApiWorld::as($token)->getJson('/api/v1/migration-runs/'.$failed->id)->assertOk()->json('data');
+    expectShape($run, $schemas['MigrationRun']);
+    expectShape($run['migrations'][0], $schemas['ProjectMigrationScripts']);
+    expectShape($run['steps'][0], $schemas['MigrationRun']['properties']['steps']['items']);
+
+    $applied = MigrationRunWorld::make();
+    MigrationLocks::applyThrough($applied, 1);
+    $ledger = ApiWorld::as(ApiWorld::token($applied->dba))
+        ->getJson("/api/v1/migration-projects/{$applied->project->id}/targets/{$applied->connection->id}")
+        ->assertOk()
+        ->json('data.applied');
+    expectShape($ledger[0], $targetFields['properties']['applied']['items']);
+});
+
+test('the run request schema lists the fields the controller validates', function () {
+    $schema = openApiSpec()['components']['schemas']['CreateMigrationRun'];
+
+    expect(array_keys($schema['properties']))->toEqualCanonicalizing(['kind', 'through_sequence', 'reason'])
+        ->and($schema['required'])->toBe(['kind']);
+});
+
+test('the migration enums of the specification are those of the application', function () {
+    $schemas = openApiSpec()['components']['schemas'];
+    // A nullable enum lists null as well.
+    $values = fn (array $property) => array_values(array_filter($property['enum'], is_string(...)));
+    $run = $schemas['MigrationRun']['properties'];
+    $target = $schemas['MigrationTarget']['properties'];
+    $migration = $schemas['ProjectMigration']['properties'];
+
+    expect($values($run['status']))->toEqualCanonicalizing(array_column(MigrationRunStatus::cases(), 'value'))
+        ->and($values($run['kind']))->toEqualCanonicalizing(array_column(MigrationRunKind::cases(), 'value'))
+        ->and($values($run['stop_mode']))->toEqualCanonicalizing(array_column(MigrationStopMode::cases(), 'value'))
+        ->and($values($run['steps']['items']['properties']['status']))->toEqualCanonicalizing(array_column(MigrationStepStatus::cases(), 'value'))
+        ->and($values($target['driver']))->toEqualCanonicalizing(array_column(DbDriver::cases(), 'value'))
+        ->and($values($target['state']))->toEqualCanonicalizing(array_column(MigrationTargetState::cases(), 'value'))
+        ->and($values($target['locked_reason']))->toEqualCanonicalizing(array_column(MigrationLockReason::cases(), 'value'))
+        ->and($values($migration['status']))->toEqualCanonicalizing(array_column(ProjectMigrationStatus::cases(), 'value'))
+        ->and($values($migration['tx_mode']))->toEqualCanonicalizing(array_column(MigrationTxMode::cases(), 'value'));
 });

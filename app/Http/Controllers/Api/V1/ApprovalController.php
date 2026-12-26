@@ -2,11 +2,16 @@
 
 namespace App\Http\Controllers\Api\V1;
 
+use App\Enums\MigrationRunStatus;
 use App\Http\Controllers\Controller;
+use App\Http\Resources\Api\V1\MigrationRunResource;
 use App\Http\Resources\Api\V1\QueryRequestResource;
+use App\Models\MigrationRun;
 use App\Models\QueryRequest;
 use App\Models\User;
 use App\Services\Approvals\ApprovalService;
+use App\Services\Approvals\DecisionRules;
+use App\Services\Approvals\MigrationRunApprovalService;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -15,7 +20,8 @@ use Illuminate\Support\Facades\Gate;
 /**
  * Approve, reject and cancel through the same ApprovalService the web UI and
  * the chat callbacks use, so ADR-008 (no self-review, override rules) and the
- * request state machine apply unchanged.
+ * request state machine apply unchanged. Migration runs are decided the same
+ * way through MigrationRunApprovalService (ADR-031).
  */
 class ApprovalController extends Controller
 {
@@ -75,6 +81,40 @@ class ApprovalController extends Controller
         return new QueryRequestResource($queryRequest->refresh());
     }
 
+    /** Approve a pending migration run. An override is never applied here, as for a request. */
+    public function approveRun(Request $request, MigrationRun $migrationRun, MigrationRunApprovalService $runApprovals): MigrationRunResource|JsonResponse
+    {
+        $user = $request->user();
+
+        $this->guardRunDecidable($user, $migrationRun);
+
+        if ($runApprovals->isOverride($migrationRun, $user)) {
+            return response()->json([
+                'message' => 'Approving this run would be an override, which needs a written reason and cannot be done through the API. Use the web form.',
+                'override_url' => MigrationRunResource::overrideUrl($migrationRun),
+            ], 403);
+        }
+
+        $this->decideRun(fn () => $runApprovals->approve($migrationRun, $user, self::CHANNEL), $migrationRun);
+
+        return new MigrationRunResource($migrationRun->refresh());
+    }
+
+    public function rejectRun(Request $request, MigrationRun $migrationRun, MigrationRunApprovalService $runApprovals): MigrationRunResource
+    {
+        $data = $request->validate([
+            'reason' => ['required', 'string', 'max:'.DecisionRules::MAX_REASON_LENGTH],
+        ]);
+
+        $user = $request->user();
+
+        $this->guardRunDecidable($user, $migrationRun);
+
+        $this->decideRun(fn () => $runApprovals->reject($migrationRun, $user, $data['reason'], self::CHANNEL), $migrationRun);
+
+        return new MigrationRunResource($migrationRun->refresh());
+    }
+
     /**
      * Who may know the request exists (`view`) is checked first, so a caller
      * without that right gets a 403 and learns nothing about its state; for the
@@ -98,6 +138,29 @@ class ApprovalController extends Controller
         } catch (AuthorizationException $e) {
             if (! $queryRequest->fresh()?->isPending()) {
                 abort(409, 'This request has already been decided.');
+            }
+
+            throw $e;
+        }
+    }
+
+    /** The same order as guardDecidable(): visibility (403), then state (409), then permission (403). */
+    private function guardRunDecidable(User $user, MigrationRun $run): void
+    {
+        Gate::forUser($user)->authorize('view', $run);
+
+        abort_unless($run->status === MigrationRunStatus::Pending, 409, 'This run has already been decided.');
+
+        Gate::forUser($user)->authorize('review', $run);
+    }
+
+    private function decideRun(callable $action, MigrationRun $run): void
+    {
+        try {
+            $action();
+        } catch (AuthorizationException $e) {
+            if ($run->fresh()?->status !== MigrationRunStatus::Pending) {
+                abort(409, 'This run has already been decided.');
             }
 
             throw $e;
