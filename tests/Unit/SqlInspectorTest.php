@@ -4627,3 +4627,32 @@ test('a verdict on a language literal reads as a verdict on a name when no liter
 
     expect($echo->invoke($inspector, [$verdict, 'other']))->toBe(['DO ... LANGUAGE foo is not allowed through QueryProxy: x.', 'other']);
 });
+
+// PDO pgsql sends the text only up to a NUL byte, so the server would run less
+// than was judged.
+dataset('SQL holding a NUL byte', [
+    'at the start' => "\0SELECT 1",
+    'in the middle' => "DELETE FROM t\0 WHERE id = 1",
+    'at the end' => "SELECT 1\0",
+    'in a comment' => "SELECT 1 /* \0 */",
+    'in a line comment' => "SELECT 1 -- \0\n",
+    'in a literal' => "SELECT 'a\0b'",
+]);
+
+const NUL_REFUSAL = 'SQL must not contain a NUL byte: a database driver may cut the text there, so the server would run something other than what QueryProxy checked.';
+
+test('SQL holding a NUL byte is refused on every driver', function (string $sql) {
+    foreach ([...DbDriver::cases(), null] as $driver) {
+        $result = inspect($sql, $driver);
+
+        expect($result->violations)->toBe([NUL_REFUSAL])
+            ->and($result->statements)->toBe([]);
+    }
+})->with('SQL holding a NUL byte');
+
+// The executor splits the SQL stored with a request, which may have been
+// approved before NUL was refused.
+test('splitStatements refuses text holding a NUL byte', function (string $sql) {
+    expect(fn () => app(SqlInspector::class)->splitStatements($sql))
+        ->toThrow(InvalidArgumentException::class, NUL_REFUSAL);
+})->with('SQL holding a NUL byte');

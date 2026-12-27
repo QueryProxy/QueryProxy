@@ -67,6 +67,8 @@ use PhpMyAdmin\SqlParser\TokenType;
  *    PostgreSQL, and when the driver is unknown, a listed name is rejected
  *    in every scope: plain SET, SET SESSION and SET LOCAL alike.
  *
+ * SQL holding a NUL byte is refused on every driver.
+ *
  * Seven more things are refused outright, because each one raises what the
  * session may do or lifts the read-only defence, and none has a use that
  * needs a person's approval to be worth the risk:
@@ -554,6 +556,8 @@ class SqlInspector
 
     private const INVALID_UTF8_VIOLATION = 'SQL must be valid UTF-8.';
 
+    private const NUL_BYTE_VIOLATION = 'SQL must not contain a NUL byte: a database driver may cut the text there, so the server would run something other than what QueryProxy checked.';
+
     private const UNREADABLE_SQL_VIOLATION = 'QueryProxy could not read this SQL: the lexer found no statement in text that is not empty.';
 
     private const UNICODE_WHITESPACE_VIOLATION = 'SQL must not contain Unicode whitespace or byte-order marks outside string literals, quoted identifiers and comments.';
@@ -738,6 +742,12 @@ class SqlInspector
      */
     private function lexicalView(string $sql, ?DbDriver $driver): array
     {
+        // PDO pgsql sends the text only up to a NUL byte: "DELETE FROM t\0
+        // WHERE id = 1" loses its WHERE. Refused wherever it stands.
+        if (str_contains($sql, "\0")) {
+            return [$sql, self::NUL_BYTE_VIOLATION];
+        }
+
         // Checked on the text as sent: resolving the comments could drop the
         // bytes the lexer cannot read, and the server would still get them.
         if (! mb_check_encoding($sql, 'UTF-8')) {
@@ -909,14 +919,20 @@ class SqlInspector
      * semicolon inside a literal has never ended a statement.
      *
      * Text the lexer cannot read (see unreadableTextViolation()) is never
-     * split: reading it as no statement at all would be fail-open.
+     * split: reading it as no statement at all would be fail-open. Nor is
+     * text holding a NUL byte: the executor splits the SQL stored with a
+     * request without inspecting it again.
      *
      * @return list<string>
      *
-     * @throws InvalidArgumentException when the lexer cannot read $sql
+     * @throws InvalidArgumentException when the lexer cannot read $sql, or it holds a NUL byte
      */
     public function splitStatements(string $sql): array
     {
+        if (str_contains($sql, "\0")) {
+            throw new InvalidArgumentException(self::NUL_BYTE_VIOLATION);
+        }
+
         $tokens = $this->lexTokens($sql);
         $unreadable = $this->unreadableTextViolation($sql, $tokens);
 

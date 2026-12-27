@@ -6,6 +6,29 @@ All notable changes to QueryProxy are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-27
+
+A security release: it fixes a bypass of the SQL guard and updates one bundled
+dependency. It adds no features or migrations. Every earlier release is
+affected by the bypass. Upgrade now if you have PostgreSQL connections.
+
+### Security
+
+- **SQL guard bypass on PostgreSQL connections.** The server could run something
+  other than what QueryProxy had checked and the approver had seen, including a
+  statement the guard is there to refuse. SQL that holds a NUL byte is now
+  refused, on every driver, both when a request is submitted and when it runs.
+- `nesbot/carbon` updated from 3.16.1 to 3.17.0 for two denial-of-service
+  advisories published on 2026-12-26 (GHSA-5cvh-686p-h46c,
+  GHSA-3hfg-7jjg-93f8). Whether they can be exploited through QueryProxy was
+  not assessed.
+
+### Changed
+
+- A request that was submitted before the upgrade and holds a NUL byte now
+  fails when it runs, whether it reads or writes, and none of its SQL reaches
+  the database.
+
 ## [0.4.3] - 2026-12-25
 
 A security release: it updates the bundled dependencies and adds no features or
@@ -1452,7 +1475,8 @@ The first public release.
 - **Deployment** — zero-config `docker compose up` (app + worker + scheduler,
   SQLite default), published container image `ghcr.io/queryproxy/queryproxy`.
 
-[Unreleased]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.0...v0.4.1
