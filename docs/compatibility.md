@@ -42,6 +42,11 @@ required TLS. The tables below say how each system does on those.
 | Required TLS refuses a server without TLS; CA verification | Yes | Not tested |
 | Connection test reports the session as encrypted | Reports "unknown" | Not tested |
 
+Migration management does not support CockroachDB or YugabyteDB targets. Both
+connect with the PostgreSQL driver, so QueryProxy asks the server what it is and
+refuses them when they are added to a migration project. Adding a PostgreSQL
+target therefore needs a reachable server.
+
 ## CockroachDB
 
 Add the connection with the driver **PostgreSQL**, port `26257` (the SQL
@@ -128,6 +133,12 @@ been run against them. Connection poolers in transaction mode (Neon's
 pooled endpoint, Supabase's pooler) are a known risk for session-level
 settings such as the statement timeout outside transactions, and for the
 process number used to stop a statement.
+
+A PostgreSQL target whose `standard_conforming_strings` is `off` needs a
+start-up parameter from QueryProxy. A pooler that drops or refuses it makes
+QueryProxy refuse to run SQL there. Set the parameter to `on` for the server,
+database or role, or connect without the pooler. This has not been tested
+against a real PgBouncer or RDS Proxy.
 
 ## Running the tests locally
 
