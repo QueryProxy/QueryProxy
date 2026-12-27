@@ -45,6 +45,11 @@ use Illuminate\Validation\ValidationException;
  * worker records the statement as started before it sends it and reads the
  * request after that; so as long as the statement is recorded as started and
  * the step still runs, the signal is repeated a couple of times.
+ *
+ * The request is committed before the first signal, so it stands whatever the
+ * target does. BackendCanceller gives up on a target that does not answer, and
+ * a target that slow is not asked again: the call returns and says that the
+ * signal did not get through.
  */
 class MigrationStopService
 {
@@ -52,6 +57,9 @@ class MigrationStopService
     private const SIGNAL_ATTEMPTS = 3;
 
     private const SIGNAL_PAUSE_MICROSECONDS = 300_000;
+
+    /** Seconds after which the signal is not sent again: a target that makes the sends take this long is not answering. */
+    private const SIGNAL_BUDGET_SECONDS = 5;
 
     public function __construct(private readonly BackendCanceller $canceller) {}
 
@@ -150,6 +158,7 @@ class MigrationStopService
     {
         $connection = $run->connection;
         $signalled = null;
+        $startedAt = hrtime(true);
 
         for ($attempt = 1; $attempt <= self::SIGNAL_ATTEMPTS; $attempt++) {
             $step = $this->runningStep($run);
@@ -159,6 +168,10 @@ class MigrationStopService
             }
 
             $signalled = $this->canceller->cancel($connection, $step->backend_pid, $step->backend_session) || $signalled === true;
+
+            if (hrtime(true) - $startedAt >= self::SIGNAL_BUDGET_SECONDS * 1_000_000_000) {
+                return $signalled;
+            }
 
             usleep(self::SIGNAL_PAUSE_MICROSECONDS);
         }

@@ -20,6 +20,7 @@ use App\Services\Approvals\ApprovalNotifier;
 use App\Services\Execution\BackendCanceller;
 use App\Services\Migrations\Contracts\DispatchesMigrationSteps;
 use App\Services\Sql\SqlInspector;
+use App\Support\ProcessDeadline;
 use Closure;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\Cache;
@@ -39,7 +40,9 @@ use Throwable;
  *  - R2: its lease ran out (the worker is dead, though a statement may still
  *    run on the target), or
  *  - R3: the job's failed() hook says so (settleAfterJobFailure()): a job that
- *    hit its timeout settles its own step at once instead of waiting.
+ *    failed with its step still open settles it at once instead of waiting. A
+ *    job that ran out of time loses its process instead (ApplyMigrationStep),
+ *    and its step is left to R1 / R2.
  *
  * What the reaper does to the target is only stop and read: it ends or cancels
  * the recorded session and asks pg_xact_status what became of a transaction. It
@@ -84,8 +87,8 @@ use Throwable;
  * is free.
  *
  * A target that accepts a connection and never answers cannot be bounded from
- * inside this process, so `migrations:reap` puts a deadline on what it asks
- * about each step, see underDeadline().
+ * inside this process, so `migrations:reap` and the failed() hook of a job put
+ * a deadline on what they ask about each step, see underDeadline().
  *
  * Every completed pass leaves a heartbeat in the cache, so queryproxy:doctor
  * can tell a running reaper from a stopped one.
@@ -101,6 +104,9 @@ class MigrationReaper
     public const HEARTBEAT_STALE_AFTER = 180;
 
     private const REDISPATCH_THROTTLE_SECONDS = 600;
+
+    /** Seconds the failed() hook of a job waits for the target before its process is ended (underDeadline()). */
+    private const FAILURE_DEADLINE_SECONDS = 60;
 
     /** How long a connection is left alone after a pass was ended while asking its target. */
     private const UNANSWERED_BACKOFF_SECONDS = 600;
@@ -123,6 +129,8 @@ class MigrationReaper
         private readonly DispatchesMigrationSteps $dispatcher,
         private readonly MigrationLedger $ledger,
         private readonly SqlInspector $inspector,
+        /** A test gives the container a shorter one. */
+        private readonly int $failureDeadline = self::FAILURE_DEADLINE_SECONDS,
     ) {}
 
     /**
@@ -197,10 +205,11 @@ class MigrationReaper
     }
 
     /**
-     * R3: the step's job failed (timeout, or an exception that left the step
-     * running). When it is this very worker's step the worker is giving up and
-     * the step is settled at once; another worker's step goes through the
-     * ordinary rules. Never throws: it runs inside the queue's failure handler.
+     * R3: the step's job failed (an exception that left the step running, or a
+     * delivery after its attempt was spent). When it is this very worker's step
+     * the worker is giving up and the step is settled at once; another worker's
+     * step goes through the ordinary rules. Never throws: it runs inside the
+     * queue's failure handler.
      */
     public function settleAfterJobFailure(MigrationStep $step, string $failingWorkerId): void
     {
@@ -211,7 +220,8 @@ class MigrationReaper
                 return;
             }
 
-            $this->settleOrphan($current, force: $current->worker_id === $failingWorkerId, source: 'job_failed');
+            // The queue has dropped the job by now, so losing this worker to a frozen target runs nothing twice.
+            $this->settleOrphan($current, force: $current->worker_id === $failingWorkerId, source: 'job_failed', deadline: $this->failureDeadline);
         } catch (Throwable $e) {
             Log::error('Settling a migration step after its job failed did not work; the reaper looks again.', [
                 'step_id' => $step->id,
@@ -282,17 +292,13 @@ class MigrationReaper
 
     /**
      * Run what asks the target about a step, under a deadline when the caller
-     * has a process of its own to lose (`migrations:reap`; never a queue worker,
-     * whose job timeout is the same alarm).
+     * has a process it may lose (`migrations:reap`, or a queue worker in the
+     * failed() hook of a job).
      *
-     * A frozen server accepts the connection and answers nothing. pdo_pgsql
-     * waits for such an answer without limit, mysqlnd does so during the
-     * handshake, and no server side timeout runs on a server that is frozen.
-     * SIGALRM with its default action ends the wait: the kernel ends the
-     * process, blocked call and all. At most the fence has been written by
-     * then, so the next pass judges the step from the same records. The mark
-     * left in the cache keeps the following passes away from that connection
-     * for a while, so they get to everything else.
+     * A frozen target ends the process (ProcessDeadline). At most the fence has
+     * been written by then, so the next pass judges the step from the same
+     * records. The mark left in the cache keeps the following passes away from
+     * that connection for a while, so they get to everything else.
      *
      * @template T
      *
@@ -314,13 +320,9 @@ class MigrationReaper
             return self::DEFERRED;
         }
 
-        pcntl_signal(SIGALRM, SIG_DFL);
-        pcntl_alarm($deadline);
-
         try {
-            return $examine();
+            return ProcessDeadline::run($deadline, $examine);
         } finally {
-            pcntl_alarm(0);
             rescue(fn () => Cache::forget($mark));
         }
     }

@@ -53,6 +53,8 @@ volumes:
 #
 #  worker:
 #    image: queryproxy/queryproxy:latest
+#    # Keeps PHP off PID 1, where the kernel ignores the alarm behind a hard time limit.
+#    init: true
 #    # --timeout must stay QUERYPROXY_EXECUTION_TIMEOUT + 10. The image's
 #    # entrypoint computes exactly that into QUERYPROXY_WORKER_TIMEOUT before it
 #    # runs this command, so read it from there ($$ stops Compose from expanding
@@ -80,6 +82,8 @@ volumes:
 #
 #  migration-worker:
 #    image: queryproxy/queryproxy:latest
+#    # Keeps PHP off PID 1, where the kernel ignores the alarm behind a hard time limit.
+#    init: true
 #    # --timeout must stay QUERYPROXY_MIGRATION_TIMEOUT + 10; the entrypoint
 #    # computes it into QUERYPROXY_MIGRATION_WORKER_TIMEOUT (read it here, as above).
 #    command: sh -c 'exec php artisan queue:work migrations --queue=migrations --tries=1 --timeout="$${QUERYPROXY_MIGRATION_WORKER_TIMEOUT:?set by the image entrypoint}"'

@@ -5,11 +5,17 @@ namespace App\Services\Execution;
 use App\Enums\DbDriver;
 use App\Models\Connection;
 use App\Services\Connections\DynamicConnectionFactory;
+use Illuminate\Container\Container;
 use Illuminate\Database\Connection as DatabaseConnection;
+use Illuminate\Database\Connectors\ConnectionFactory;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use PDO;
+use Symfony\Component\Process\Exception\ProcessTimedOutException;
+use Symfony\Component\Process\Process;
 use Throwable;
+
+use function Illuminate\Support\php_binary;
 
 /**
  * Stops a statement that is running on a target database.
@@ -45,6 +51,14 @@ use Throwable;
  * run only with the main identity.
  * Nothing here throws: a stop that could not be delivered returns false.
  *
+ * cancel() is called from web requests, where no alarm can end a wait, and
+ * neither pdo_pgsql nor mysqlnd bounds the wait for a server that accepts and
+ * never answers. So the signal to a database server is sent by a short-lived
+ * PHP process (runSignalProcess()) that is killed after SIGNAL_TIMEOUT_SECONDS.
+ * It gets the control connection's settings, password included, on its standard
+ * input, never on the command line or in its environment. Where PHP may not
+ * start processes (proc_open disabled) the signal is sent from this one.
+ *
  * The migration reaper (ADR-031) also uses three read-or-end calls on the same
  * control connection, all of them answering "could not tell" (null / false)
  * instead of throwing: sessionExists() (is that very session still there),
@@ -57,6 +71,21 @@ use Throwable;
  */
 class BackendCanceller
 {
+    /** Seconds the signal to a server may take, connecting included, before the target is given up on. */
+    public const SIGNAL_TIMEOUT_SECONDS = 8;
+
+    /** Drivers that wait for a server, and so are signalled from a process that can be killed. */
+    private const SERVER_DRIVERS = ['pgsql', 'mysql', 'mariadb', 'sqlsrv'];
+
+    /** Exit codes of the signalling process; any other one is a failure too. */
+    private const SIGNAL_DELIVERED = 0;
+
+    private const SIGNAL_REFUSED = 10;
+
+    private const SIGNAL_FAILED = 11;
+
+    private const SIGNAL_SCRIPT = 'require $argv[1]; exit(\App\Services\Execution\BackendCanceller::runSignalProcess((string) stream_get_contents(STDIN)));';
+
     /** What a SQL Server login_time stamp looks like (CONVERT style 121 of a datetime: milliseconds at most); anything else is never put into SQL. */
     private const SQLSRV_STAMP = '/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,3})?$/';
 
@@ -157,7 +186,7 @@ class BackendCanceller
      *
      * @param  string|null  $token  the start stamp identify() returned for that session
      * @param  bool  $asReader  the run used the read-only identity, so try it first
-     * @return bool true when the target accepted the signal for that very session; false when it could not be delivered
+     * @return bool true when the target accepted the signal for that very session; false when it could not be delivered, a target that did not answer in time included
      */
     public function cancel(Connection $connection, int $pid, ?string $token = null, bool $asReader = false): bool
     {
@@ -175,9 +204,18 @@ class BackendCanceller
             try {
                 $name = $this->factory->configureControl($connection, $readIdentity);
 
-                if ($this->signal(DB::connection($name), $driver, $pid, $token)) {
+                if ($this->deliver($name, $driver, $pid, $token, ['connection_id' => $connection->id, 'read_identity' => $readIdentity])) {
                     return true;
                 }
+            } catch (ProcessTimedOutException) {
+                Log::warning('The target did not answer in time; the signal to stop a statement is given up on.', [
+                    'connection_id' => $connection->id,
+                    'read_identity' => $readIdentity,
+                    'seconds' => self::SIGNAL_TIMEOUT_SECONDS,
+                ]);
+
+                // A target that does not answer one identity does not answer the other.
+                break;
             } catch (Throwable $e) {
                 // Class and code only: the message can quote host or user names.
                 Log::warning('Could not signal the target session to stop a statement.', [
@@ -319,19 +357,87 @@ class BackendCanceller
         }
     }
 
+    /**
+     * Send the signal over the control connection $name, in a process of its
+     * own when that connection goes to a server.
+     *
+     * @param  array{connection_id: int, read_identity: bool}  $context  for the log of a process that failed
+     *
+     * @throws ProcessTimedOutException when the target did not answer in time
+     */
+    private function deliver(string $name, DbDriver $driver, int $pid, ?string $token, array $context): bool
+    {
+        $config = (array) config("database.connections.{$name}");
+
+        if (! in_array($config['driver'] ?? null, self::SERVER_DRIVERS, true) || ! function_exists('proc_open')) {
+            return self::signal(DB::connection($name), $driver, $pid, $token);
+        }
+
+        // Errors go to stderr, so that stdout holds the report alone.
+        $process = new Process([php_binary(), '-d', 'display_errors=stderr', '-r', self::SIGNAL_SCRIPT, '--', base_path('vendor/autoload.php')]);
+        $process->setInput(serialize(['config' => $config, 'driver' => $driver->value, 'pid' => $pid, 'token' => $token]));
+        $process->setTimeout(self::SIGNAL_TIMEOUT_SECONDS);
+
+        // Killed, and ProcessTimedOutException thrown, when it runs too long.
+        $exitCode = $process->run();
+
+        if ($exitCode !== self::SIGNAL_DELIVERED && $exitCode !== self::SIGNAL_REFUSED) {
+            // The process writes the class and code of what went wrong, never a message.
+            $report = json_decode($process->getOutput(), true);
+
+            Log::warning('Could not signal the target session to stop a statement.', [
+                ...$context,
+                'exception' => $report['exception'] ?? null,
+                'code' => $report['code'] ?? null,
+                'exit_code' => $exitCode,
+            ]);
+        }
+
+        return $exitCode === self::SIGNAL_DELIVERED;
+    }
+
+    /**
+     * The body of the signalling process (deliver()). It runs without the
+     * application: only the autoloader, the connection settings it is given and
+     * signal(). Returns the exit code.
+     */
+    public static function runSignalProcess(string $task): int
+    {
+        try {
+            // Its own deadline too, so it does not outlive a parent that was killed while it waited.
+            if (function_exists('pcntl_alarm')) {
+                pcntl_alarm(self::SIGNAL_TIMEOUT_SECONDS + 2);
+            }
+
+            ['config' => $config, 'driver' => $driver, 'pid' => $pid, 'token' => $token] = unserialize($task, ['allowed_classes' => false]);
+
+            $factory = new ConnectionFactory(new Container);
+            $db = $factory->make($config, 'queryproxy_signal');
+            // What a connection of the application has too: a lost one is opened once more, and the error of that try
+            // is the one reported, not "no reconnector".
+            $db->setReconnector(fn (DatabaseConnection $lost) => $lost->setPdo($factory->make($config, 'queryproxy_signal')->getRawPdo()));
+
+            return self::signal($db, DbDriver::from($driver), $pid, $token) ? self::SIGNAL_DELIVERED : self::SIGNAL_REFUSED;
+        } catch (Throwable $e) {
+            echo json_encode(['exception' => $e::class, 'code' => (string) ($e->getPrevious()?->getCode() ?? $e->getCode())]);
+
+            return self::SIGNAL_FAILED;
+        }
+    }
+
     /** pdo_pgsql hands booleans back as bool; other paths as 't' / '1'. */
     private function isTrue(mixed $value): bool
     {
         return $value === true || $value === 1 || $value === '1' || $value === 't' || $value === 'true';
     }
 
-    private function signal(DatabaseConnection $db, DbDriver $driver, int $pid, ?string $token): bool
+    private static function signal(DatabaseConnection $db, DbDriver $driver, int $pid, ?string $token): bool
     {
         // $pid is an int, so interpolating it into the statements that cannot take a parameter is safe.
         switch ($driver) {
             case DbDriver::Pgsql:
                 if ($token !== null && preg_match(self::COCKROACH_STAMP, $token, $session) === 1) {
-                    return $this->cancelCockroach($db, $session[1]);
+                    return self::cancelCockroach($db, $session[1]);
                 }
 
                 // Another role's row shows no backend_start, so the stamp also
@@ -385,7 +491,7 @@ class BackendCanceller
      * the statement runs on until the statement timeout cuts it (writes are
      * interrupted at once). docs/compatibility.md, "Stopping a read".
      */
-    private function cancelCockroach(DatabaseConnection $db, string $sessionId): bool
+    private static function cancelCockroach(DatabaseConnection $db, string $sessionId): bool
     {
         if ((int) $db->scalar('SELECT count(*) FROM [SHOW CLUSTER SESSIONS] WHERE session_id = ?', [$sessionId]) < 1) {
             return false;

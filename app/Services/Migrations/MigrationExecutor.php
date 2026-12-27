@@ -1248,10 +1248,19 @@ class MigrationExecutor
         }
     }
 
-    /** Between statements the step shows it is alive and its lease (and the slot's) runs from now. */
+    /**
+     * Between statements the step shows it is alive and renews its lease and
+     * the slot's. A renewed lease reaches no further than the first one did:
+     * the job's process is ended at its timeout (ApplyMigrationStep), so a
+     * lease counted again from the last statement would only keep the reaper
+     * and the connection waiting for a worker that is gone. Never less than the
+     * slack, for a worker without that deadline.
+     */
     private function renewLease(MigrationStepContext $ctx): void
     {
-        $this->appWrite(function () use ($ctx): void {
+        $leaseSeconds = max(self::LEASE_SLACK, $ctx->leaseSeconds - intdiv(hrtime(true) - $ctx->startedAt, 1_000_000_000));
+
+        $this->appWrite(function () use ($ctx, $leaseSeconds): void {
             // A lease that ran out is not pushed forward again: once the reaper fenced the step, only it decides.
             $renewed = MigrationStep::query()
                 ->whereKey($ctx->step->id)
@@ -1260,7 +1269,7 @@ class MigrationExecutor
                 ->where('lease_expires_at', '>', now())
                 ->update([
                     'heartbeat_at' => now(),
-                    'lease_expires_at' => now()->addSeconds($ctx->leaseSeconds),
+                    'lease_expires_at' => now()->addSeconds($leaseSeconds),
                     'updated_at' => now(),
                 ]);
 
@@ -1269,7 +1278,7 @@ class MigrationExecutor
             }
 
             // A slot that is no longer this step's means another migration may be running on the connection: send nothing more.
-            if (! $this->slots->extend($ctx->connection->id, $ctx->step->id, $ctx->leaseSeconds)) {
+            if (! $this->slots->extend($ctx->connection->id, $ctx->step->id, $leaseSeconds)) {
                 throw new MigrationStepAbandoned('The connection\'s migration slot is no longer held by this step.');
             }
         });

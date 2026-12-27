@@ -1,14 +1,19 @@
 <?php
 
 /*
- * A target that accepts and then says nothing, for the reaper tests. Not a test
- * file.
+ * A target that stops answering, for the reaper and frozen target tests. Not a
+ * test file.
  *
  *   php tests/Support/silent_target.php <pgsql|mysql>
+ *   php tests/Support/silent_target.php proxy <host> <port> <marker>
  *
  * pgsql lets the login through (no TLS) and never answers a query; mysql never
- * sends the greeting, so the client hangs in the handshake. Output: the port it
- * listens on, on 127.0.0.1. It runs until it is killed, at most five minutes.
+ * sends the greeting, so the client hangs in the handshake. proxy stands in
+ * front of a real server and relays (no TLS) until a client sends a message
+ * that holds <marker>: the server still gets that message, and from then on
+ * nothing is relayed in either direction, for the old connections and for new
+ * ones, as if the server had frozen. Output: the port it listens on, on
+ * 127.0.0.1. It runs until it is killed, at most five minutes.
  */
 
 $server = stream_socket_server('tcp://127.0.0.1:0');
@@ -18,6 +23,65 @@ fwrite(STDOUT, substr($name, strrpos($name, ':') + 1)."\n");
 
 $clients = [];
 $deadline = time() + 300;
+
+if (($argv[1] ?? '') === 'proxy') {
+    [, , $host, $port, $marker] = $argv;
+
+    // Stream id => [the socket, the one its bytes go to, whether it is the client's side].
+    $routes = [];
+    $frozen = false;
+
+    while (time() < $deadline) {
+        $read = [$server, ...($frozen ? [] : array_column($routes, 0))];
+        $write = $except = null;
+
+        if (stream_select($read, $write, $except, 1) < 1) {
+            continue;
+        }
+
+        foreach ($read as $socket) {
+            if ($socket === $server) {
+                $client = stream_socket_accept($server, 5);
+                // Kept either way, so the connection stays open.
+                $clients[] = $client;
+
+                if (! $frozen) {
+                    $upstream = stream_socket_client("tcp://{$host}:{$port}");
+                    $routes[(int) $client] = [$client, $upstream, true];
+                    $routes[(int) $upstream] = [$upstream, $client, false];
+                }
+
+                continue;
+            }
+
+            // Closed by an earlier turn of this loop, or nothing is relayed any more.
+            if ($frozen || ! isset($routes[(int) $socket])) {
+                continue;
+            }
+
+            [, $other, $fromClient] = $routes[(int) $socket];
+            $data = (string) fread($socket, 65536);
+
+            if ($data === '') {
+                unset($routes[(int) $socket], $routes[(int) $other]);
+                fclose($socket);
+                fclose($other);
+
+                continue;
+            }
+
+            for ($sent = 0; $sent < strlen($data); $sent += $written) {
+                if (($written = (int) @fwrite($other, substr($data, $sent))) < 1) {
+                    break;
+                }
+            }
+
+            $frozen = $fromClient && str_contains($data, $marker);
+        }
+    }
+
+    exit;
+}
 
 while (time() < $deadline) {
     $client = @stream_socket_accept($server, 5);

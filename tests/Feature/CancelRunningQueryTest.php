@@ -17,11 +17,14 @@ use App\Services\Execution\BackendCanceller;
 use App\Services\Execution\QueryExecutor;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Database\QueryException;
 use Illuminate\Database\SQLiteConnection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Storage;
 use Livewire\Livewire;
+use Tests\Integration\Migrations\StepProcess;
 
 /**
  * Stopping a running query: who may, what changes, what is audited, and what
@@ -740,6 +743,52 @@ test('Cancel: a control connection that cannot be used yields false instead of a
 
     expect(app(BackendCanceller::class)->cancel($connection, 7))->toBeFalse();
 });
+
+test('Cancel: a target that accepts and never answers is given up on in bounded time, under one identity only', function (DbDriver $driver) {
+    [$silent, $port] = StepProcess::silentTarget($driver->value);
+
+    try {
+        $connection = Connection::factory()->create([
+            'driver' => $driver,
+            'host' => '127.0.0.1',
+            'port' => (string) $port,
+            'options' => [],
+            'read_username' => 'reader',
+            'read_password' => 'secret',
+        ]);
+
+        $startedAt = microtime(true);
+
+        expect(app(BackendCanceller::class)->cancel($connection, 4242, null, asReader: true))->toBeFalse()
+            // pdo_pgsql waits for the answer until the signalling process is killed; a second identity would double that.
+            ->and(microtime(true) - $startedAt)->toBeLessThan(BackendCanceller::SIGNAL_TIMEOUT_SECONDS + 6.0);
+    } finally {
+        $silent->stop(0);
+    }
+})->with([DbDriver::Pgsql, DbDriver::Mysql]);
+
+test('Cancel: a signal that cannot connect is logged with the connection, the identity and the driver\'s own error code', function (DbDriver $driver, string $code) {
+    // A port nothing listens on: refused at once.
+    $free = stream_socket_server('tcp://127.0.0.1:0');
+    $port = (string) substr(strrchr((string) stream_socket_get_name($free, false), ':'), 1);
+    fclose($free);
+
+    $connection = Connection::factory()->create(['driver' => $driver, 'host' => '127.0.0.1', 'port' => $port, 'options' => []]);
+    Log::spy();
+
+    expect(app(BackendCanceller::class)->cancel($connection, 4242))->toBeFalse();
+
+    Log::shouldHaveReceived('warning')->once()->with('Could not signal the target session to stop a statement.', [
+        'connection_id' => $connection->id,
+        'read_identity' => false,
+        'exception' => QueryException::class,
+        'code' => $code,
+        'exit_code' => 11,
+    ]);
+})->with([
+    'pgsql' => [DbDriver::Pgsql, '7'],
+    'mysql' => [DbDriver::Mysql, '2002'],
+]);
 
 test('Cancel: the session id is read through the raw PDO and a failure is just null', function () {
     $canceller = app(BackendCanceller::class);
