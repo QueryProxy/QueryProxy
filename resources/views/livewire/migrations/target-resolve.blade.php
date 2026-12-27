@@ -131,6 +131,17 @@
                             </x-ui.panel>
                         @endif
 
+                        @if ($canWithdraw)
+                            <x-ui.panel title="Withdraw the migration" padded>
+                                <div class="flex flex-col items-start gap-3">
+                                    <p class="text-[12px] leading-[1.55] text-mute">
+                                        Use this when the script itself is wrong. Migration #{{ $step->sequence }} was not applied, so it can be withdrawn: that lifts this lock{{ $otherUnlocks->isEmpty() ? '' : ' and the lock of '.$otherUnlocks->implode(', ') }}, and a new migration can take its place.
+                                    </p>
+                                    <x-ui.btn :href="route('migrations.show', ['project' => $project->id, 'migration' => $step->migration_id])" icon="x">Open the migration to withdraw it</x-ui.btn>
+                                </div>
+                            </x-ui.panel>
+                        @endif
+
                         <x-ui.panel title="Mark as applied" padded>
                             <form wire:submit="markApplied" wire:confirm="Record migration #{{ $step->sequence }} as applied on {{ $target->connection->name }}? Nothing is run on the database." class="flex flex-col gap-3">
                                 <p class="text-[12px] leading-[1.55] text-mute">

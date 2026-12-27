@@ -23,7 +23,7 @@
             @endif
             @if ($canWithdraw)
                 <x-ui.btn wire:click="withdraw" variant="danger" icon="x"
-                          wire:confirm="Withdraw this migration? It can no longer be applied and its number is not reused.">Withdraw</x-ui.btn>
+                          wire:confirm="Withdraw this migration? It can no longer be applied and its number is not reused.{{ $unlocks->isEmpty() ? '' : ' This also lifts the lock of: '.$unlocks->implode(', ').'.' }}">Withdraw</x-ui.btn>
             @endif
         </div>
     </div>
@@ -36,6 +36,13 @@
         @error('migration')
             <x-ui.alert tone="danger" icon="alert" role="alert">{{ $message }}</x-ui.alert>
         @enderror
+
+        @if ($unlocks->isNotEmpty())
+            <x-ui.alert tone="pending" icon="lock">
+                <strong class="font-semibold text-ink">Not applied, and locking {{ $unlocks->implode(', ') }}.</strong>
+                If the script is at fault, withdraw it: that lifts the lock, and a new migration can take its place.
+            </x-ui.alert>
+        @endif
 
         @if ($migration->tx_mode === \App\Enums\MigrationTxMode::PerStatement)
             <x-ui.alert tone="pending" icon="alert">

@@ -234,7 +234,7 @@
                                 <x-ui.btn type="submit" icon="plus" wire:loading.attr="disabled" wire:target="addTarget" :disabled="$candidates->isEmpty()">Add</x-ui.btn>
                             </div>
                         </x-ui.field>
-                        <p class="text-[11.5px] leading-[1.5] text-mute-3">All targets of a project share one SQL dialect: PostgreSQL, or MySQL and MariaDB.</p>
+                        <p class="text-[11.5px] leading-[1.5] text-mute-3">All targets of a project share one SQL dialect: PostgreSQL, or MySQL and MariaDB. CockroachDB and YugabyteDB are not supported.</p>
                     </form>
                 @endif
             </x-ui.panel>

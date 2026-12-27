@@ -62,7 +62,9 @@ use Throwable;
  *    they are for the reaper.
  *
  * A failed step ends the run and locks the target; there is no retry here and
- * no rollback of earlier migrations.
+ * no rollback of earlier migrations. The one exception to the lock is a server
+ * migrations do not support (UnsupportedMigrationTarget): nothing was sent and
+ * the migration is not at fault.
  */
 class MigrationExecutor
 {
@@ -201,6 +203,9 @@ class MigrationExecutor
             $db = $this->openSession($ctx, $plan['txMode']);
 
             $this->runStatements($ctx, $plan['statements'], $plan['txMode'], $db);
+        } catch (UnsupportedMigrationTarget $e) {
+            // Nothing was sent, and the server says nothing about the migration: the target is not locked for it.
+            $this->settleFailed($ctx, MigrationStepStatus::NotApplied, MigrationLockReason::Failed, $this->safeMessage($e, $ctx), leaveUnlocked: true);
         } catch (MigrationPreflightFailed $e) {
             $this->settleFailed($ctx, MigrationStepStatus::NotApplied, MigrationLockReason::Failed, $this->safeMessage($e, $ctx));
         } catch (MigrationStepAbandoned $e) {
@@ -321,7 +326,8 @@ class MigrationExecutor
      * cancelling, limits set and, for a PostgreSQL transaction, BEGIN sent and
      * the xid stored. No migration statement has been sent when this returns.
      *
-     * @throws MigrationPreflightFailed when the engine is not supported
+     * @throws UnsupportedMigrationTarget when the server is not one migrations support
+     * @throws MigrationPreflightFailed
      */
     private function openSession(MigrationStepContext $ctx, MigrationTxMode $txMode): DatabaseConnection
     {
@@ -345,8 +351,8 @@ class MigrationExecutor
             $version = (string) ($row->version ?? '');
             $serverVersionNum = (int) ($row->num ?? 0);
 
-            if (str_starts_with($version, 'CockroachDB') || str_contains($version, '-YB-') || str_contains($version, 'YugabyteDB')) {
-                throw new MigrationPreflightFailed('CockroachDB and YugabyteDB targets are not supported for migrations.');
+            if (MigrationEngineProbe::isUnsupportedPgsql($version)) {
+                throw new UnsupportedMigrationTarget(MigrationEngineProbe::UNSUPPORTED_MESSAGE);
             }
 
             if (! $this->session->enableClientConnectionCheck($db, $serverVersionNum)) {
@@ -894,6 +900,10 @@ class MigrationExecutor
      * the target, free the slot, audit, and tell the people who must know. One
      * application-database transaction; if the step was already settled by
      * someone else (the reaper) nothing here is written.
+     *
+     * With $leaveUnlocked the target goes back to ready instead, unless this
+     * run found it locked: a retry run that sends nothing leaves the target as
+     * locked as the dba found it.
      */
     private function settleFailed(
         MigrationStepContext $ctx,
@@ -903,6 +913,7 @@ class MigrationExecutor
         ?MigrationStatementExecution $failed = null,
         MigrationStatementStatus $failedAs = MigrationStatementStatus::Failed,
         bool $rolledBack = false,
+        bool $leaveUnlocked = false,
     ): void {
         try {
             [$outcome, $message] = $this->withEarlierAttempt($ctx, $outcome, $message);
@@ -911,7 +922,8 @@ class MigrationExecutor
                 $reason = MigrationLockReason::Unknown;
             }
 
-            $settled = $this->appWrite(fn () => DB::transaction(function () use ($ctx, $outcome, $reason, $message, $failed, $failedAs, $rolledBack): bool {
+            // null: the step was settled by someone else; true: the target is locked; false: it is ready again.
+            $locked = $this->appWrite(fn () => DB::transaction(function () use ($ctx, $outcome, $reason, $message, $failed, $failedAs, $rolledBack, $leaveUnlocked): ?bool {
                 $step = $ctx->step;
 
                 // A step that is committing can only end as applied, not applied or unknown.
@@ -921,7 +933,7 @@ class MigrationExecutor
                 ));
 
                 if (! $this->machine->transitionStep($step, $from, $outcome, ['error_message' => $message])) {
-                    return false;
+                    return null;
                 }
 
                 if ($rolledBack) {
@@ -937,7 +949,14 @@ class MigrationExecutor
 
                 // Queued as well: the run may not have been marked as started when the step failed.
                 $this->machine->transitionRun($ctx->run, [MigrationRunStatus::Queued, MigrationRunStatus::Running], MigrationRunStatus::Failed);
-                $this->machine->lockTarget($ctx->target, $ctx->run, $reason, $step);
+                $keepsLock = ! $leaveUnlocked || MigrationResume::previousStep($step) !== null;
+
+                if ($keepsLock) {
+                    $this->machine->lockTarget($ctx->target, $ctx->run, $reason, $step);
+                } else {
+                    $this->machine->finishTarget($ctx->target, $ctx->run);
+                }
+
                 $this->slots->release($step->id);
 
                 $applied = MigrationStatementExecution::query()
@@ -963,12 +982,14 @@ class MigrationExecutor
                     'error' => $message,
                 ]);
 
-                audit()->record(AuditEvent::MigrationTargetLocked, team: $ctx->run->project->team, actor: $ctx->run->reviewer, connection: $ctx->connection, metadata: [
-                    ...$base,
-                    'reason' => $reason->value,
-                ]);
+                if ($keepsLock) {
+                    audit()->record(AuditEvent::MigrationTargetLocked, team: $ctx->run->project->team, actor: $ctx->run->reviewer, connection: $ctx->connection, metadata: [
+                        ...$base,
+                        'reason' => $reason->value,
+                    ]);
+                }
 
-                return true;
+                return $keepsLock;
             }));
         } catch (MigrationStepAbandoned $e) {
             Log::warning('The outcome of a failed migration step could not be written; the reaper settles it.', [
@@ -979,17 +1000,20 @@ class MigrationExecutor
             return;
         }
 
-        if (! $settled) {
+        if ($locked === null) {
             Log::warning('A migration step was settled by someone else before this worker could record its failure.', ['step_id' => $ctx->step->id]);
             $this->recordLateCompletion($ctx, $outcome->value);
 
             return;
         }
 
-        $this->announce(function () use ($ctx): void {
+        $this->announce(function () use ($ctx, $locked): void {
             $run = $ctx->run->fresh();
 
-            ApprovalNotifier::targetLocked($ctx->target->fresh(), $run);
+            if ($locked) {
+                ApprovalNotifier::targetLocked($ctx->target->fresh(), $run);
+            }
+
             ApprovalNotifier::runFinished($run);
         });
     }

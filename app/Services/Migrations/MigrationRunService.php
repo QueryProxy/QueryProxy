@@ -169,7 +169,7 @@ class MigrationRunService
      * lock, not a new request. The pair is claimed first, so a "mark as
      * applied" or an unlock racing with it loses.
      *
-     * @param  int|null  $throughSequence  the last migration of an apply retry; the end of the interrupted run when omitted
+     * @param  int|null  $throughSequence  the last migration of an apply retry; retryEnd() of the interrupted run when omitted
      *
      * @throws AuthorizationException when the user may not resolve the target
      * @throws ValidationException when the target is not locked by a migration that can be retried
@@ -208,7 +208,7 @@ class MigrationRunService
 
             [$from, $to] = $previous->kind === MigrationRunKind::Rollback
                 ? $this->rollbackRange($target, $locked)
-                : $this->retryRange($target, $locked, $throughSequence ?? $previous->to_sequence);
+                : $this->retryRange($target, $locked, $throughSequence ?? $this->retryEnd($target, $previous));
 
             $resume = $this->resumePoint($locked);
 
@@ -231,6 +231,16 @@ class MigrationRunService
         ApprovalNotifier::runSubmitted($run);
 
         return $run;
+    }
+
+    /**
+     * Where an apply retry of the interrupted run ends unless told otherwise:
+     * its last migration that is still pending. The ones after the locking
+     * migration can be withdrawn while the target is locked.
+     */
+    public function retryEnd(MigrationTarget $target, MigrationRun $interrupted): int
+    {
+        return $this->ledger->pending($target, $interrupted->to_sequence)->last()?->sequence ?? $interrupted->to_sequence;
     }
 
     /**

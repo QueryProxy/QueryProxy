@@ -10,6 +10,7 @@ use App\Services\Migrations\MigrationAuthoringService;
 use App\Services\Migrations\MigrationProjectService;
 use App\Services\Sql\SqlRedactor;
 use Illuminate\Support\Facades\Gate;
+use Livewire\Attributes\Locked;
 use Livewire\Attributes\Title;
 use Livewire\Component;
 
@@ -27,6 +28,10 @@ class MigrationShow extends Component
     public ProjectMigration $migration;
 
     public ?string $notice = null;
+
+    /** @var list<int> the locked targets the withdraw button said it would unlock */
+    #[Locked]
+    public array $shownTargetIds = [];
 
     /** Livewire updates do not pass through the route's flag middleware, so each request re-checks it. */
     public function boot(): void
@@ -53,17 +58,23 @@ class MigrationShow extends Component
     {
         $this->notice = null;
 
-        $this->migration = $authoring->withdraw($this->migration, auth()->user());
-        $this->notice = "Migration #{$this->migration->sequence} is withdrawn. Its number is not reused.";
+        $unlocked = $authoring->unlockedByWithdrawal($this->migration->refresh(), auth()->user())->pluck('connection.name');
+
+        $this->migration = $authoring->withdraw($this->migration, auth()->user(), $this->shownTargetIds);
+
+        $this->notice = "Migration #{$this->migration->sequence} is withdrawn. Its number is not reused.".
+            ($unlocked->isEmpty() ? '' : " Unlocked: {$unlocked->implode(', ')}.");
     }
 
-    public function render(SqlRedactor $redactor, MigrationProjectService $projects)
+    public function render(SqlRedactor $redactor, MigrationProjectService $projects, MigrationAuthoringService $authoring)
     {
         // Membership can end while a tab is open; mount's check is not enough.
         $this->authorize('view', $this->migration);
 
         $migration = $this->migration->refresh();
         $canViewRaw = Gate::allows('viewRawSql', $migration);
+        $unlocks = $authoring->unlockedByWithdrawal($migration, auth()->user());
+        $this->shownTargetIds = $unlocks->modelKeys();
 
         // The scripts are judged for the project's targets, so they decide the redactor's dialect.
         $driver = $projects->targetDrivers($this->project)[0] ?? null;
@@ -78,6 +89,7 @@ class MigrationShow extends Component
                 ? null
                 : ($canViewRaw ? $migration->down_sql : $redactor->redact($migration->down_sql, $driver)),
             'canWithdraw' => $migration->status === ProjectMigrationStatus::Published && Gate::allows('withdraw', $migration),
+            'unlocks' => $unlocks->pluck('connection.name'),
         ]);
     }
 }

@@ -17,7 +17,7 @@ use Illuminate\Validation\ValidationException;
 
 /**
  * How a dba lifts the lock of a migration target (ADR-031, K-4). There are
- * three ways, none of them automatic:
+ * four ways, none of them automatic:
  *
  *  - mark as applied (markApplied): the dba states that the migration that
  *    locked the target is in place after all. The step becomes
@@ -30,6 +30,9 @@ use Illuminate\Validation\ValidationException;
  *    ledger is not touched, it is already right.
  *  - retry: a new run that needs approval, opened by
  *    MigrationRunService::requestRetry().
+ *  - withdraw the migration: when it was not applied, its script is at fault
+ *    and it is taken back by MigrationAuthoringService::withdraw(), which
+ *    calls unlockForWithdrawal() for every target that waits on it.
  *
  * Every action starts by reading the target row under a lock and checking that
  * it is still locked by the very step the dba was shown, holds no run (a retry
@@ -133,6 +136,20 @@ class MigrationResolutionService
 
             return $step;
         });
+    }
+
+    /**
+     * Lift the lock of a target whose migration is being withdrawn. Only for
+     * MigrationAuthoringService::withdraw(), which calls it inside its
+     * transaction, holding the target row, after it has checked that the
+     * actor may resolve the target and that the step was not applied.
+     *
+     * @throws ValidationException when the target is no longer locked and free
+     */
+    public function unlockForWithdrawal(MigrationTarget $target, User $dba, MigrationStep $step): void
+    {
+        $this->unlock($target);
+        $this->recordUnlock($target, $dba, $step, 'withdrawn');
     }
 
     /**

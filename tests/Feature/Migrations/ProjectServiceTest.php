@@ -13,9 +13,13 @@ use App\Models\MigrationTarget;
 use App\Models\ProjectMigration;
 use App\Models\Team;
 use App\Models\User;
+use App\Services\Migrations\MigrationEngineProbe;
 use App\Services\Migrations\MigrationProjectService;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Validation\ValidationException;
+
+// The connections of these tests point at no server; what one answers is set where it matters.
+beforeEach(fn () => $this->partialMock(MigrationEngineProbe::class, fn ($mock) => $mock->shouldReceive('version')->andReturn('PostgreSQL 17.6 on x86_64-pc-linux-gnu')));
 
 /**
  * A team with one user per role.

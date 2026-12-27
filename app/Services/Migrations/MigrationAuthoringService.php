@@ -6,6 +6,7 @@ use App\Enums\AuditEvent;
 use App\Enums\MigrationRunKind;
 use App\Enums\MigrationRunStatus;
 use App\Enums\MigrationStepStatus;
+use App\Enums\MigrationTargetState;
 use App\Enums\MigrationTxMode;
 use App\Enums\ProjectMigrationStatus;
 use App\Models\MigrationProject;
@@ -16,6 +17,7 @@ use App\Models\ProjectMigration;
 use App\Models\User;
 use App\Services\Sql\SqlInspector;
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Validation\ValidationException;
@@ -28,7 +30,9 @@ use Illuminate\Validation\ValidationException;
  * sequence number and freezes the content with a checksum, all in one
  * transaction. After that the migration never changes; a mistake is fixed by
  * a new migration. A published migration that is applied nowhere and is in no
- * open run can be withdrawn; its number is not reused.
+ * open run can be withdrawn; its number is not reused. When it failed and left
+ * targets locked, a dba withdraws it and the locks are lifted with it, as long
+ * as every one of them says `not_applied`.
  *
  * Every state change is a conditional UPDATE: the row moves only if it still
  * is in the state the caller expects, so an edit and a publish, two
@@ -41,9 +45,12 @@ class MigrationAuthoringService
     /** Bytes per script. The scripts are stored in longText columns; this bounds what one save may carry. */
     public const MAX_SCRIPT_BYTES = 1048576;
 
+    private const LOCK_MESSAGE = 'A locked target waits on this migration; resolve the lock first.';
+
     public function __construct(
         private readonly SqlInspector $inspector,
         private readonly MigrationProjectService $projects,
+        private readonly MigrationResolutionService $resolutions,
     ) {}
 
     /**
@@ -214,14 +221,33 @@ class MigrationAuthoringService
     /**
      * Withdraw a published migration that no target has and no open run covers.
      *
+     * Targets that are locked because this migration was not applied on them are
+     * unlocked in the same transaction; only a dba of the team (or a system
+     * admin) may do that, and one locked target in any other state refuses the
+     * whole withdrawal.
+     *
+     * The project's target rows are locked before the migration row, the order
+     * a run request takes them in, so a withdrawal and a retry of the same
+     * migration wait for each other and cannot deadlock: whichever commits
+     * first is seen by the other.
+     *
+     * @param  list<int>|null  $shownTargetIds  the locked targets the actor was told would be unlocked; a lock on any other refuses the withdrawal. Null when nothing was shown
+     *
      * @throws AuthorizationException
-     * @throws ValidationException when it is not published, was applied (or may have been) on a target, or an open run covers it
+     * @throws ValidationException when it is not published, was applied (or may have been) on a target, an open run covers it, or a locked target may not be unlocked
      */
-    public function withdraw(ProjectMigration $migration, User $actor): ProjectMigration
+    public function withdraw(ProjectMigration $migration, User $actor, ?array $shownTargetIds = null): ProjectMigration
     {
         Gate::forUser($actor)->authorize('withdraw', $migration);
 
-        DB::transaction(function () use ($migration, $actor) {
+        DB::transaction(function () use ($migration, $actor, $shownTargetIds) {
+            // Rows read and nothing else: what is read below stays true until the commit.
+            MigrationTarget::query()
+                ->where('project_id', $migration->project_id)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+
             $claimed = ProjectMigration::query()
                 ->whereKey($migration->id)
                 ->where('status', ProjectMigrationStatus::Published->value)
@@ -243,6 +269,20 @@ class MigrationAuthoringService
                 throw ValidationException::withMessages(['migration' => $reason]);
             }
 
+            $waiting = $this->lockedOn($migration);
+
+            if ($reason = $this->unlockBlocker($waiting, $actor)) {
+                throw ValidationException::withMessages(['migration' => $reason]);
+            }
+
+            if ($shownTargetIds !== null && $waiting->pluck('id')->diff($shownTargetIds)->isNotEmpty()) {
+                throw ValidationException::withMessages(['migration' => 'The targets this migration locked changed; look at them again before you withdraw it.']);
+            }
+
+            foreach ($waiting as $target) {
+                $this->resolutions->unlockForWithdrawal($target, $actor, $target->lockedStep);
+            }
+
             audit()->record(AuditEvent::MigrationWithdrawn, team: $migration->project->team, actor: $actor, metadata: [
                 'project_id' => $migration->project_id,
                 'migration_id' => $migration->id,
@@ -255,13 +295,88 @@ class MigrationAuthoringService
     }
 
     /**
+     * The locked targets that a withdrawal by this user would unlock, for the
+     * screens. Empty when no target waits on the migration, and when the
+     * withdrawal would be refused. withdraw() checks everything again.
+     *
+     * @return Collection<int, MigrationTarget>
+     */
+    public function unlockedByWithdrawal(ProjectMigration $migration, User $actor): Collection
+    {
+        $none = new Collection;
+
+        if ($migration->status !== ProjectMigrationStatus::Published || ! Gate::forUser($actor)->allows('withdraw', $migration)) {
+            return $none;
+        }
+
+        $waiting = $this->lockedOn($migration);
+
+        if ($waiting->isEmpty()
+            || $this->unlockBlocker($waiting, $actor) !== null
+            || $this->withdrawBlocker($migration, (int) $migration->sequence) !== null) {
+            return $none;
+        }
+
+        return $waiting;
+    }
+
+    /**
+     * The targets that are locked by a step of this migration.
+     *
+     * @return Collection<int, MigrationTarget>
+     */
+    private function lockedOn(ProjectMigration $migration): Collection
+    {
+        return MigrationTarget::query()
+            ->with(['lockedStep.run', 'connection', 'project.team'])
+            ->where('project_id', $migration->project_id)
+            ->where('state', MigrationTargetState::Locked->value)
+            ->whereIn('locked_step_id', MigrationStep::query()->where('migration_id', $migration->id)->select('id'))
+            ->orderBy('id')
+            ->get();
+    }
+
+    /**
+     * Why the locks on these targets cannot be lifted by a withdrawal, or null
+     * when they can (also when there is none).
+     *
+     * @param  Collection<int, MigrationTarget>  $waiting
+     */
+    private function unlockBlocker(Collection $waiting, User $actor): ?string
+    {
+        foreach ($waiting as $target) {
+            if (! Gate::forUser($actor)->allows('resolve', [MigrationRun::class, $target])) {
+                return self::LOCK_MESSAGE;
+            }
+
+            if ($target->active_run_id !== null) {
+                return 'A run is open on a target this migration locked; cancel it or let it be decided first.';
+            }
+
+            if ($target->lockedStep->status !== MigrationStepStatus::NotApplied) {
+                return self::LOCK_MESSAGE;
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Why a migration cannot be withdrawn, or null when it can.
      *
      * Applied-then-rolled-back migrations are pending again and may go. Anything
      * that may have touched a target stays: an applied or resolved step of an
      * apply or baseline run that was not rolled back, a partial or unknown step
-     * of any run, a step that is running, a step a locked target waits on, and
-     * any migration inside an open run's range.
+     * of any run, a step that is running, and any migration inside an open
+     * run's range. Targets locked on it are judged by unlockBlocker().
+     *
+     * A `pending` step does not count. In an open run the range check above
+     * covers it. In a run that is over it was never started and never will be:
+     * pending moves only to running, through MigrationStateMachine::claimStep(),
+     * which needs the target to be running that very run, and a run lets go of
+     * its target in the transaction that ends it. A statement is recorded, and
+     * only then sent, for a running step alone, so such a step sent nothing.
+     * The steps after a failed or stopped one stay pending for good.
      *
      * The step of a rollback run is the `down` script: when it succeeded it is
      * the very thing that took the migration back, so only a rollback that is
@@ -283,7 +398,6 @@ class MigrationAuthoringService
 
         $values = fn (array $statuses) => array_map(fn (MigrationStepStatus $status) => $status->value, $statuses);
         $inDoubt = [
-            MigrationStepStatus::Pending,
             MigrationStepStatus::Running,
             MigrationStepStatus::Committing,
             MigrationStepStatus::Partial,
@@ -313,11 +427,7 @@ class MigrationAuthoringService
             return 'This migration was applied to a target, or may have been; it cannot be withdrawn.';
         }
 
-        $lockedOnIt = MigrationTarget::query()
-            ->whereIn('locked_step_id', MigrationStep::query()->where('migration_id', $migration->id)->select('id'))
-            ->exists();
-
-        return $lockedOnIt ? 'A locked target waits on this migration; resolve the lock first.' : null;
+        return null;
     }
 
     /**

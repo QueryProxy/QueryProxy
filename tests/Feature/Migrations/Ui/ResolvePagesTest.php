@@ -5,9 +5,12 @@ use App\Enums\MigrationRunStatus;
 use App\Enums\MigrationStatementStatus;
 use App\Enums\MigrationStepStatus;
 use App\Enums\MigrationTargetState;
+use App\Enums\ProjectMigrationStatus;
+use App\Livewire\Migrations\MigrationShow;
 use App\Livewire\Migrations\ProjectShow;
 use App\Livewire\Migrations\TargetResolve;
 use App\Models\MigrationRun;
+use App\Services\Migrations\MigrationAuthoringService;
 use Livewire\Livewire;
 use Tests\Support\MigrationLocks;
 use Tests\Support\MigrationRunWorld;
@@ -132,4 +135,94 @@ test('the lock page of a target from another project answers 404', function () {
     $this->actingAs($this->world->dba)
         ->get(route('migrations.targets.resolve', ['project' => $this->world->project, 'target' => $foreign->target]))
         ->assertNotFound();
+});
+
+test('a migration that was not applied can be withdrawn from the lock page\'s link, and the button says what it unlocks', function () {
+    MigrationLocks::lock($this->world, MigrationStepStatus::NotApplied);
+    $migration = $this->world->migrations[1];
+    $name = $this->world->connection->name;
+    $page = ['project' => $this->world->project, 'migration' => $migration];
+
+    Livewire::actingAs($this->world->dba)->test(TargetResolve::class, $this->parameters)
+        ->assertSee('Withdraw the migration')
+        ->assertSee(route('migrations.show', $page));
+
+    Livewire::actingAs($this->world->dba)->test(MigrationShow::class, $page)
+        ->assertSee("This also lifts the lock of: {$name}.")
+        ->assertSee("Not applied, and locking {$name}.")
+        ->call('withdraw')
+        ->assertHasNoErrors()
+        ->assertSee("Unlocked: {$name}.")
+        ->assertDontSee('This also lifts the lock of');
+
+    expect($migration->refresh()->status)->toBe(ProjectMigrationStatus::Withdrawn)
+        ->and($this->world->target->refresh()->state)->toBe(MigrationTargetState::Ready);
+});
+
+test('a developer is neither offered the withdrawal of a locking migration nor allowed it', function () {
+    MigrationLocks::lock($this->world, MigrationStepStatus::NotApplied);
+    $page = ['project' => $this->world->project, 'migration' => $this->world->migrations[1]];
+
+    Livewire::actingAs($this->world->writer)->test(TargetResolve::class, $this->parameters)
+        ->assertDontSee('Withdraw the migration');
+
+    Livewire::actingAs($this->world->writer)->test(MigrationShow::class, $page)
+        ->assertDontSee('This also lifts the lock of')
+        ->call('withdraw')
+        ->assertHasErrors(['migration'])
+        ->assertSee('resolve the lock first');
+
+    expect($this->world->target->refresh()->state)->toBe(MigrationTargetState::Locked);
+});
+
+test('a lock that may have left something on the target offers no withdrawal', function () {
+    MigrationLocks::lock($this->world, MigrationStepStatus::Partial);
+
+    Livewire::actingAs($this->world->dba)->test(TargetResolve::class, $this->parameters)
+        ->assertSee('Mark as applied')
+        ->assertDontSee('Withdraw the migration');
+});
+
+test('the retry form offers the last migration of the interrupted run that is still pending', function (array $withdrawn, string $end) {
+    MigrationLocks::lock($this->world, MigrationStepStatus::Partial);
+
+    foreach ($withdrawn as $sequence) {
+        app(MigrationAuthoringService::class)->withdraw($this->world->migrations[$sequence], $this->world->writer);
+    }
+
+    Livewire::actingAs($this->world->dba)->test(TargetResolve::class, $this->parameters)
+        ->assertSet('retryThrough', $end)
+        ->call('retry')
+        ->assertHasNoErrors();
+
+    expect(MigrationRun::query()->latest('id')->first()->to_sequence)->toBe((int) $end);
+})->with([
+    'the last one withdrawn' => [[3], '2'],
+    'all that was left withdrawn' => [[2, 3], '1'],
+]);
+
+test('a withdrawal behind an open retry form moves its selection to what is still pending', function () {
+    MigrationLocks::lock($this->world, MigrationStepStatus::Partial);
+
+    $page = Livewire::actingAs($this->world->dba)->test(TargetResolve::class, $this->parameters)
+        ->assertSet('retryThrough', '3');
+
+    app(MigrationAuthoringService::class)->withdraw($this->world->migrations[3], $this->world->writer);
+
+    // What the dba saw selected is not replaced without a word.
+    $page->call('retry')
+        ->assertHasErrors(['sequence'])
+        ->assertSet('retryThrough', '2')
+        ->call('retry')
+        ->assertHasNoErrors();
+
+    expect(MigrationRun::query()->latest('id')->first()->to_sequence)->toBe(2);
+});
+
+test('a chosen end of a retry that is still pending stays chosen', function () {
+    MigrationLocks::lock($this->world, MigrationStepStatus::Partial);
+
+    Livewire::actingAs($this->world->dba)->test(TargetResolve::class, $this->parameters)
+        ->set('retryThrough', '1')
+        ->assertSet('retryThrough', '1');
 });

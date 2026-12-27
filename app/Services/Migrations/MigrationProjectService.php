@@ -13,11 +13,15 @@ use App\Models\MigrationRun;
 use App\Models\MigrationTarget;
 use App\Models\Team;
 use App\Models\User;
+use App\Services\Secrets\SecretResolutionException;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
+use InvalidArgumentException;
+use Throwable;
 
 /**
  * Projects and their targets (ADR-031): who creates them, which connections
@@ -37,7 +41,10 @@ class MigrationProjectService
     /** Drivers a migration may be applied to in the first release (ADR-031, K-8). */
     private const TARGET_DRIVERS = [DbDriver::Pgsql, DbDriver::Mysql, DbDriver::Mariadb];
 
-    public function __construct(private readonly MigrationLedger $ledger) {}
+    public function __construct(
+        private readonly MigrationLedger $ledger,
+        private readonly MigrationEngineProbe $probe,
+    ) {}
 
     /**
      * @throws AuthorizationException when the actor may not create projects in the team
@@ -104,10 +111,12 @@ class MigrationProjectService
     }
 
     /**
-     * Make a connection of the project's team a target of the project.
+     * Make a connection of the project's team a target of the project. A pgsql
+     * connection is asked what server it is first, so CockroachDB and
+     * YugabyteDB are refused here and not by a run.
      *
      * @throws AuthorizationException
-     * @throws ValidationException when the connection is another team's, uses a driver migrations do not support, is already a target, or has another SQL dialect than the project's targets
+     * @throws ValidationException when the connection is another team's, uses a driver or server migrations do not support, cannot be reached, is already a target, or has another SQL dialect than the project's targets
      */
     public function addTarget(MigrationProject $project, Connection $connection, User $actor): MigrationTarget
     {
@@ -121,17 +130,21 @@ class MigrationProjectService
             throw ValidationException::withMessages(['connection' => "Migrations are not supported on {$connection->driver->label()} connections; use PostgreSQL, MySQL or MariaDB."]);
         }
 
+        if ($connection->driver === DbDriver::Pgsql) {
+            // Refused without asking the server when the project cannot take it anyway.
+            $this->assertDialectFits($project, $connection);
+
+            // Outside the transaction: no row stays locked while a server is being asked.
+            $this->assertSupportedServer($connection);
+        }
+
         try {
             return DB::transaction(function () use ($project, $connection, $actor) {
                 // The project row is the lock two concurrent additions meet on: the
                 // dialect is checked after it, so neither sees "no targets yet".
                 MigrationProject::query()->whereKey($project->id)->lockForUpdate()->first();
 
-                $family = $this->dialectOf($project);
-
-                if ($family !== null && $family !== $this->dialectOfDriver($connection->driver)) {
-                    throw ValidationException::withMessages(['connection' => 'All targets of a project must use the same SQL dialect (PostgreSQL, or MySQL/MariaDB).']);
-                }
+                $this->assertDialectFits($project, $connection);
 
                 $target = new MigrationTarget(['project_id' => $project->id, 'connection_id' => $connection->id]);
                 $target->save();
@@ -221,6 +234,67 @@ class MigrationProjectService
         }
 
         return array_values($drivers);
+    }
+
+    /** @throws ValidationException */
+    private function assertDialectFits(MigrationProject $project, Connection $connection): void
+    {
+        $family = $this->dialectOf($project);
+
+        if ($family !== null && $family !== $this->dialectOfDriver($connection->driver)) {
+            throw ValidationException::withMessages(['connection' => 'All targets of a project must use the same SQL dialect (PostgreSQL, or MySQL/MariaDB).']);
+        }
+    }
+
+    /**
+     * A target whose server cannot be asked is not added. The driver's message
+     * names the host, the address it resolved to and the user, so only the kind
+     * of failure is shown; the message itself goes to the application log.
+     *
+     * @throws ValidationException
+     */
+    private function assertSupportedServer(Connection $connection): void
+    {
+        try {
+            $version = $this->probe->version($connection);
+        } catch (Throwable $e) {
+            Log::warning('Could not ask a migration target what server it is.', [
+                'connection_id' => $connection->id,
+                'exception' => $e::class,
+                'message' => $e->getMessage(),
+            ]);
+
+            throw ValidationException::withMessages(['connection' => 'The target was not added. QueryProxy must ask the server what it is before migrations may run on it, and '.$this->probeFailure($e).'. Test the connection on the Connections page, then add it again.']);
+        }
+
+        if (MigrationEngineProbe::isUnsupportedPgsql($version)) {
+            throw ValidationException::withMessages(['connection' => MigrationEngineProbe::UNSUPPORTED_MESSAGE]);
+        }
+    }
+
+    /** Why the server could not be asked, in words that carry nothing of the connection. */
+    private function probeFailure(Throwable $e): string
+    {
+        if ($e instanceof SecretResolutionException) {
+            return 'its password could not be read from the secret store';
+        }
+
+        // The factory refuses hosts this instance does not allow.
+        if ($e instanceof InvalidArgumentException) {
+            return 'this instance does not allow connections to it';
+        }
+
+        $message = $e->getMessage();
+
+        return match (true) {
+            str_contains($message, 'password authentication failed'), str_contains($message, 'no password supplied') => 'the server refused the login',
+            str_contains($message, 'database "') && str_contains($message, 'does not exist') => 'the database does not exist on the server',
+            str_contains($message, 'timeout expired') => 'the server did not answer in time',
+            // Before the TLS words: an older server ends this refusal with "SSL off".
+            str_contains($message, 'pg_hba.conf') => 'the server refused the connection',
+            str_contains($message, 'SSL'), str_contains($message, 'certificate') => 'the TLS connection could not be set up',
+            default => 'the server could not be reached or refused the connection',
+        };
     }
 
     /** The dialect of the project: its targets' or, with none, that of its published migrations. */

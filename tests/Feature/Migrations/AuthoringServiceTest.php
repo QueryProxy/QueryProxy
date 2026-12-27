@@ -396,15 +396,16 @@ test('a migration that was applied and then rolled back can be withdrawn', funct
     expect($service->withdraw($migration, $dba)->status)->toBe(ProjectMigrationStatus::Withdrawn);
 });
 
-test('a migration a locked target waits on cannot be withdrawn', function () {
-    ['project' => $project, 'dba' => $dba] = authoringProject();
+// A dba may, when it was not applied: WithdrawLockedTest.
+test('a migration a locked target waits on cannot be withdrawn by a developer', function () {
+    ['project' => $project, 'dba' => $dba, 'developer' => $developer] = authoringProject();
     $service = app(MigrationAuthoringService::class);
     $migration = $service->publish(draftIn($project, $dba), $dba);
     $step = stepOnTarget($migration, MigrationStepStatus::NotApplied, [], MigrationRunStatus::Failed);
 
     MigrationTarget::where('project_id', $project->id)->update(['state' => 'locked', 'locked_reason' => 'failed', 'locked_step_id' => $step->id]);
 
-    expect(fn () => $service->withdraw($migration, $dba))->toThrow(ValidationException::class);
+    expect(fn () => $service->withdraw($migration, $developer))->toThrow(ValidationException::class, 'resolve the lock first');
 });
 
 /**

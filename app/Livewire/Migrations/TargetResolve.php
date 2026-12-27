@@ -9,6 +9,7 @@ use App\Models\MigrationRun;
 use App\Models\MigrationStatementExecution;
 use App\Models\MigrationTarget;
 use App\Models\Team;
+use App\Services\Migrations\MigrationAuthoringService;
 use App\Services\Migrations\MigrationLedger;
 use App\Services\Migrations\MigrationResolutionService;
 use App\Services\Migrations\MigrationResume;
@@ -21,7 +22,8 @@ use Livewire\Component;
 
 /**
  * A locked target and the ways a dba lifts the lock (ADR-031, K-4): mark as
- * applied, unlock a migration that was proven applied, or request a retry.
+ * applied, unlock a migration that was proven applied, request a retry, or
+ * withdraw a migration that was not applied (on the migration's page).
  * Everyone who may see the project reads why it is locked; the actions are
  * checked again by the services.
  */
@@ -128,17 +130,31 @@ class TargetResolve extends Component
         }
     }
 
-    public function render(MigrationLedger $ledger)
+    public function render(MigrationLedger $ledger, MigrationAuthoringService $authoring, MigrationRunService $runs)
     {
         // Membership can end while a tab is open; mount's check is not enough.
         $this->authorize('view', $this->project);
 
         $target = $this->target->refresh()->load('connection');
-        $step = $target->isLocked() ? $target->lockedStep()->with(['run', 'migration:id,project_id,sequence,title'])->first() : null;
+        $step = $target->isLocked() ? $target->lockedStep()->with(['run', 'migration:id,project_id,sequence,title,status'])->first() : null;
         $held = $target->active_run_id !== null;
         $canResolve = Gate::allows('resolve', [MigrationRun::class, $target]);
         $applied = $step?->status === MigrationStepStatus::Applied;
         $canRetry = $step !== null && ! $applied && $step->run->kind !== MigrationRunKind::Baseline;
+
+        // Every locked target the withdrawal would unlock, this one included; empty when it is not a way out here.
+        $withdrawUnlocks = $step?->migration === null
+            ? collect()
+            : $authoring->unlockedByWithdrawal($step->migration, auth()->user());
+
+        $retryChoices = $canRetry && $canResolve && ! $held && $step->run->kind === MigrationRunKind::Apply
+            ? $ledger->pending($target)->where('sequence', '>=', $step->sequence)->values()
+            : collect();
+
+        // The migration the selection names may have been withdrawn since, the interrupted run's last one included.
+        if ($retryChoices->isNotEmpty() && ! $retryChoices->contains('sequence', (int) $this->retryThrough)) {
+            $this->retryThrough = (string) $runs->retryEnd($target, $step->run);
+        }
 
         $statements = $step === null
             ? collect()
@@ -158,9 +174,9 @@ class TargetResolve extends Component
             'heldRunId' => $held ? $target->active_run_id : null,
             'applied' => $applied,
             'canRetry' => $canRetry,
-            'retryChoices' => $canRetry && $canResolve && ! $held && $step->run->kind === MigrationRunKind::Apply
-                ? $ledger->pending($target)->where('sequence', '>=', $step->sequence)->values()
-                : collect(),
+            'canWithdraw' => $withdrawUnlocks->contains('id', $target->id),
+            'otherUnlocks' => $withdrawUnlocks->where('id', '!=', $target->id)->pluck('connection.name'),
+            'retryChoices' => $retryChoices,
             'resumeAt' => $canRetry ? MigrationResume::resumablePrefix($step) + 1 : null,
         ]);
     }

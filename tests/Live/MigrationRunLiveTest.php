@@ -16,11 +16,15 @@
 
 use App\Enums\MigrationRunKind;
 use App\Enums\MigrationRunStatus;
+use App\Enums\MigrationStepStatus;
+use App\Enums\MigrationTargetState;
+use App\Enums\ProjectMigrationStatus;
 use App\Models\AuditLog;
 use App\Models\MigrationRun;
 use App\Models\MigrationStep;
 use App\Services\Approvals\MigrationRunApprovalService;
 use App\Services\Audit\AuditTriggers;
+use App\Services\Migrations\MigrationAuthoringService;
 use App\Services\Migrations\MigrationRunService;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
@@ -28,6 +32,7 @@ use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Tests\Live\LiveAppDb;
+use Tests\Support\MigrationLocks;
 use Tests\Support\MigrationRunWorld;
 
 pest()->group('live-appdb');
@@ -125,4 +130,29 @@ test('a rejection releases the pair and the rollback request reads the ledger on
 
     expect($rollback->fresh()->kind)->toBe(MigrationRunKind::Rollback)
         ->and(MigrationStep::where('run_id', $rollback->id)->sole()->sequence)->toBe(2);
+});
+
+test('a withdrawal unlocks on the real database and locks the targets before it touches the migration', function () {
+    $world = MigrationRunWorld::make(2);
+    MigrationLocks::lock($world, MigrationStepStatus::NotApplied);
+
+    $queries = [];
+    DB::listen(function ($query) use (&$queries) {
+        $queries[] = ['sql' => strtolower($query->sql), 'transaction' => DB::transactionLevel()];
+    });
+
+    app(MigrationAuthoringService::class)->withdraw($world->migrations[1], $world->dba);
+
+    expect($world->target->fresh()->state)->toBe(MigrationTargetState::Ready)
+        ->and($world->migrations[1]->fresh()->status)->toBe(ProjectMigrationStatus::Withdrawn);
+
+    // The order a run request takes the same rows in. The other way round, a retry and a withdrawal deadlock.
+    $first = fn (Closure $matches) => collect($queries)->search(fn (array $query) => $matches($query['sql']));
+    $targetLock = $first(fn (string $sql) => str_contains($sql, 'migration_targets') && (str_contains($sql, 'for update') || str_contains($sql, 'updlock')));
+    $migrationWrite = $first(fn (string $sql) => str_starts_with($sql, 'update') && str_contains($sql, 'project_migrations'));
+
+    expect($targetLock)->toBeInt()
+        ->and($migrationWrite)->toBeInt()
+        ->and($targetLock)->toBeLessThan($migrationWrite)
+        ->and($queries[$targetLock]['transaction'])->toBeGreaterThan(0);
 });

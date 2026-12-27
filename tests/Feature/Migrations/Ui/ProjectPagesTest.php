@@ -9,6 +9,7 @@ use App\Models\MigrationStep;
 use App\Models\ProjectMigration;
 use App\Models\Team;
 use App\Models\User;
+use App\Services\Migrations\MigrationEngineProbe;
 use Livewire\Livewire;
 use Tests\Support\MigrationUiWorld;
 
@@ -16,6 +17,9 @@ use Tests\Support\MigrationUiWorld;
  * The project pages of the migration feature (ADR-031). The rules behind them
  * are tested in the service tests; these drive them through the screens.
  */
+// The connections of these tests point at no server.
+beforeEach(fn () => $this->partialMock(MigrationEngineProbe::class, fn ($mock) => $mock->shouldReceive('version')->andReturn('PostgreSQL 17.6 on x86_64-pc-linux-gnu')));
+
 test('the migration pages and the menu entry are gone while the feature is off', function () {
     $setup = MigrationUiWorld::make();
     config(['queryproxy.migrations.enabled' => false]);
