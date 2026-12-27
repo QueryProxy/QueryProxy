@@ -5,9 +5,11 @@
  * once for the whole run, then the outcome, and no call to Slack while a
  * transaction is open on the application database or on the target.
  *
- * Group "integration"; skipped without QUERYPROXY_IT_*.
+ * Group "integration"; skipped without QUERYPROXY_IT_* or on a target that
+ * migrations do not run on.
  */
 
+use App\Enums\DbDriver;
 use App\Enums\MigrationRunStatus;
 use Illuminate\Http\Client\Events\RequestSending;
 use Illuminate\Support\Facades\DB;
@@ -21,6 +23,10 @@ beforeEach(function () {
     if (! IntegrationTarget::configured()) {
         IntegrationTarget::failIfRequired('the server is not configured.');
         $this->markTestSkipped(IntegrationTarget::SKIP_MESSAGE);
+    }
+
+    if (IntegrationTarget::flavor() !== '' || ! in_array(IntegrationTarget::driver(), [DbDriver::Pgsql, DbDriver::Mysql, DbDriver::Mariadb], true)) {
+        $this->markTestSkipped('PostgreSQL, MySQL and MariaDB only.');
     }
 
     Notification::fake();
