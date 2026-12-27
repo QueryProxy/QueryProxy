@@ -506,3 +506,33 @@ test('a segment that holds only an executable comment never reaches the server',
     '/*M! */ before the statement' => ['/*M! DROP TABLE customers */; UPDATE customers SET active = 0 WHERE id > 1'],
     '/*! */ between a statement and an empty one' => ['UPDATE customers SET active = 0 WHERE id > 1; /*!40101 SET @x = 1 */; ;'],
 ]);
+
+// A request approved before the guard refused NUL bytes is still queued or
+// pending after the upgrade, and its stored SQL still holds the byte.
+test('a stored request holding a NUL byte fails without sending anything to the target', function (string $type, string $sql) {
+    [$request, $dbFile] = executionSetup($sql, ['type' => $type]);
+
+    $application = DB::getDefaultConnection();
+    $sentToTarget = [];
+    DB::listen(function (QueryExecuted $query) use ($application, &$sentToTarget) {
+        if ($query->connectionName !== $application) {
+            $sentToTarget[] = $query->sql;
+        }
+    });
+
+    expect($request->fresh()->sql_prepared)->toContain("\0");
+
+    app(QueryExecutor::class)->execute($request);
+
+    $request->refresh();
+    $rows = (new PDO('sqlite:'.$dbFile))->query('SELECT COUNT(*) FROM customers')->fetchColumn();
+
+    expect($sentToTarget)->toBe([])
+        ->and($request->status)->toBe(QueryRequestStatus::Failed)
+        ->and($request->error_message)->toContain('SQL must not contain a NUL byte')
+        ->and($request->result_path)->toBeNull()
+        ->and((int) $rows)->toBe(3);
+})->with([
+    'write' => ['write', "DELETE FROM customers\0 WHERE id = 1"],
+    'read' => ['read', "SELECT id FROM customers\0 WHERE id = 1"],
+]);
