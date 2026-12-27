@@ -12,6 +12,7 @@ use App\Models\MigrationStep;
 use App\Models\MigrationTarget;
 use App\Models\ProjectMigration;
 use App\Models\User;
+use App\Services\Metrics\MetricsRecorder;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
@@ -112,6 +113,9 @@ class MigrationBaselineService
             }
 
             $this->machine->releaseTarget($target, $run);
+
+            // Written as succeeded, not moved there by the state machine, so it is counted here (after the commit).
+            app(MetricsRecorder::class)->migrationRunFinished(MigrationRunStatus::Succeeded);
 
             audit()->record(AuditEvent::MigrationBaselined, team: $project->team, actor: $actor, connection: $target->connection, metadata: [
                 'project_id' => $project->id,

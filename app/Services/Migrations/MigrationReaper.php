@@ -73,11 +73,19 @@ use Throwable;
  * whose steps so far were all applied, after two minutes of silence. The claim
  * is conditional, so a copy of the job that turns up twice is harmless; it is
  * throttled so a backlog is not met with a new copy every minute.
+ *
+ * Every completed pass leaves a heartbeat in the cache, so queryproxy:doctor
+ * can tell a running reaper from a stopped one.
  */
 class MigrationReaper
 {
     /** Seconds of silence after which a step without a target session counts as orphaned (R1) and a run as stuck (R4). */
     public const SILENCE = 120;
+
+    public const HEARTBEAT_KEY = 'queryproxy:migration-reaper:heartbeat';
+
+    /** Seconds without a completed pass before the reaper counts as stopped (three missed runs). */
+    public const HEARTBEAT_STALE_AFTER = 180;
 
     private const REDISPATCH_THROTTLE_SECONDS = 600;
 
@@ -139,7 +147,34 @@ class MigrationReaper
             $deferred += $result === self::DEFERRED ? 1 : 0;
         }
 
-        return ['settled' => $settled, 'deferred' => $deferred, 'redispatched' => $this->redispatchStuckRuns()];
+        $redispatched = $this->redispatchStuckRuns();
+
+        $this->beat();
+
+        return ['settled' => $settled, 'deferred' => $deferred, 'redispatched' => $redispatched];
+    }
+
+    /** Seconds since the last completed pass, or null when there is none (or the cache is unreadable). */
+    public static function heartbeatAgeInSeconds(): ?int
+    {
+        try {
+            $beat = Cache::get(self::HEARTBEAT_KEY);
+        } catch (Throwable) {
+            return null;
+        }
+
+        return is_numeric($beat) ? max(0, now()->getTimestamp() - (int) $beat) : null;
+    }
+
+    /** Written after the work, so a pass that dies half-way leaves no sign of life. */
+    private function beat(): void
+    {
+        try {
+            Cache::put(self::HEARTBEAT_KEY, now()->getTimestamp(), self::HEARTBEAT_STALE_AFTER * 5);
+        } catch (Throwable $e) {
+            // The pass is done; only queryproxy:doctor will not hear of it.
+            Log::warning('The migration reaper could not record its heartbeat.', ['exception' => $e::class]);
+        }
     }
 
     /**

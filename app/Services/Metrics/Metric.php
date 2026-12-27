@@ -3,6 +3,7 @@
 namespace App\Services\Metrics;
 
 use App\Enums\GuardRule;
+use App\Enums\MigrationRunStatus;
 use App\Enums\QueryRequestStatus;
 use App\Enums\StatementType;
 
@@ -21,6 +22,9 @@ enum Metric: string
     case SlotDeferredRequestsTotal = 'queryproxy_slot_deferred_requests_total';
     case QueueDepth = 'queryproxy_queue_depth';
     case FailedJobs = 'queryproxy_failed_jobs';
+    case MigrationRunsTotal = 'queryproxy_migration_runs_total';
+    case MigrationTargetsLocked = 'queryproxy_migration_targets_locked';
+    case MigrationRunning = 'queryproxy_migration_running';
 
     /** Statuses a request is counted in as it enters them (queued is an internal hop). */
     public const COUNTED_STATUSES = [
@@ -39,9 +43,9 @@ enum Metric: string
     public function type(): string
     {
         return match ($this) {
-            self::RequestsTotal, self::GuardRejectionsTotal, self::MaskedValuesTotal, self::SlotDeferredRequestsTotal => 'counter',
+            self::RequestsTotal, self::GuardRejectionsTotal, self::MaskedValuesTotal, self::SlotDeferredRequestsTotal, self::MigrationRunsTotal => 'counter',
             self::ApprovalLatencySeconds, self::ExecutionDurationSeconds => 'histogram',
-            self::RequestsPending, self::QueueDepth, self::FailedJobs => 'gauge',
+            self::RequestsPending, self::QueueDepth, self::FailedJobs, self::MigrationTargetsLocked, self::MigrationRunning => 'gauge',
         };
     }
 
@@ -57,6 +61,9 @@ enum Metric: string
             self::SlotDeferredRequestsTotal => 'Requests held back because every connection slot was busy.',
             self::QueueDepth => 'Jobs waiting on a queue.',
             self::FailedJobs => 'Jobs in the failed jobs table.',
+            self::MigrationRunsTotal => 'Migration runs that ended, by final status.',
+            self::MigrationTargetsLocked => 'Migration targets locked until a DBA resolves them.',
+            self::MigrationRunning => 'Migrations being executed on a target.',
         };
     }
 
@@ -90,6 +97,11 @@ enum Metric: string
             self::GuardRejectionsTotal => array_map(fn (GuardRule $rule) => ['rule' => $rule->value], GuardRule::cases()),
             self::MaskedValuesTotal => array_map(fn (string $rule) => ['rule' => $rule], self::MASK_RULE_LABELS),
             self::SlotDeferredRequestsTotal => [[]],
+            self::MigrationRunsTotal => collect(MigrationRunStatus::cases())
+                ->filter(fn (MigrationRunStatus $status) => $status->isFinal())
+                ->map(fn (MigrationRunStatus $status) => ['status' => $status->value])
+                ->values()
+                ->all(),
             default => [],
         };
     }

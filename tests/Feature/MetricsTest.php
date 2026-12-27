@@ -637,6 +637,9 @@ test('Metrics: the metric names follow the plan', function () {
         'queryproxy_slot_deferred_requests_total',
         'queryproxy_queue_depth',
         'queryproxy_failed_jobs',
+        'queryproxy_migration_runs_total',
+        'queryproxy_migration_targets_locked',
+        'queryproxy_migration_running',
     ]);
 });
 

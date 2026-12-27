@@ -3,6 +3,7 @@
 namespace App\Services\Metrics;
 
 use App\Enums\GuardRule;
+use App\Enums\MigrationRunStatus;
 use App\Enums\QueryRequestStatus;
 use App\Enums\StatementType;
 use App\Models\QueryRequest;
@@ -95,6 +96,16 @@ class MetricsRecorder
     public function slotDeferred(): void
     {
         $this->guarded(fn () => $this->add(Metric::SlotDeferredRequestsTotal->value));
+    }
+
+    /** A migration run reached a final status. It never leaves it, so a run is counted once. */
+    public function migrationRunFinished(MigrationRunStatus $status): void
+    {
+        if (! $status->isFinal()) {
+            return;
+        }
+
+        $this->guarded(fn () => $this->add(Metric::MigrationRunsTotal->value, ['status' => $status->value]));
     }
 
     /**

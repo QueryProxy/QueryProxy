@@ -11,6 +11,7 @@ use App\Models\MigrationRun;
 use App\Models\MigrationStatementExecution;
 use App\Models\MigrationStep;
 use App\Models\MigrationTarget;
+use App\Services\Metrics\MetricsRecorder;
 use BackedEnum;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
@@ -168,7 +169,8 @@ class MigrationStateMachine
     /**
      * Move a run from one of the expected statuses to a new one. started_at is
      * stamped when it starts running and finished_at when it reaches a final
-     * status, unless the caller supplies them.
+     * status, unless the caller supplies them. A run that reaches a final status
+     * is counted for /metrics.
      *
      * @param  MigrationRunStatus|list<MigrationRunStatus>  $from
      * @param  array<string, mixed>  $attributes  further columns written in the same statement
@@ -195,6 +197,11 @@ class MigrationStateMachine
             ->whereKey($run->id)
             ->whereIn('status', $this->values($from))
             ->update([...$attributes, 'status' => $to, 'updated_at' => now()]);
+
+        // Only the caller that moved the row counts it; inside a transaction the recorder waits for the commit.
+        if ($claimed > 0) {
+            app(MetricsRecorder::class)->migrationRunFinished($to);
+        }
 
         return $this->settled($run, $claimed);
     }
