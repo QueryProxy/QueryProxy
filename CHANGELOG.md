@@ -10,6 +10,71 @@ All notable changes to QueryProxy are documented here. The format follows
 
 - **On MySQL and MariaDB, a write request now gives up on a metadata lock after `QUERYPROXY_LOCK_TIMEOUT` (default 5 seconds).** Before, only row locks were bounded: a DDL statement such as `ALTER TABLE` on a table that another session was using kept waiting (on MySQL for the server default of a year, on MariaDB until the statement timeout), and every later query on that table queued behind it. The write session now sets `lock_wait_timeout`, so such a request ends as `failed` with a "Lock wait timeout exceeded" error. A single DDL or DML statement that failed this way changed nothing: submit it again when the table is free, or raise `QUERYPROXY_LOCK_TIMEOUT` (at most 3600). **A request with several statements, one of them DDL, may be partly applied: check the target database before submitting it again.** MySQL and MariaDB commit implicitly at DDL, so the rollback does not undo statements that ran before the failure, and running them again would apply them twice. The setting covers every metadata lock of the write session, so a write blocked by another session's schema change or backup lock now fails the same way. Read requests are unchanged.
 
+## [0.4.4] - 2026-12-27
+
+A security release: it fixes a bypass of the SQL guard and updates one bundled
+dependency. It adds no features or migrations. Every earlier release is
+affected by the bypass. Upgrade now if you have PostgreSQL connections.
+
+### Security
+
+- **SQL guard bypass on PostgreSQL connections.** The server could run something
+  other than what QueryProxy had checked and the approver had seen, including a
+  statement the guard is there to refuse. SQL that holds a NUL byte is now
+  refused, on every driver, both when a request is submitted and when it runs.
+- `nesbot/carbon` updated from 3.16.1 to 3.17.0 for two denial-of-service
+  advisories published on 2026-12-26 (GHSA-5cvh-686p-h46c,
+  GHSA-3hfg-7jjg-93f8). Whether they can be exploited through QueryProxy was
+  not assessed.
+
+### Changed
+
+- A request that was submitted before the upgrade and holds a NUL byte now
+  fails when it runs, whether it reads or writes, and none of its SQL reaches
+  the database.
+
+## [0.4.3] - 2026-12-25
+
+A security release: it updates the bundled dependencies and adds no features or
+migrations. Upgrading is recommended for every installation. Whether each
+advisory can be exploited through QueryProxy was not assessed one by one.
+
+### Security
+
+- Symfony components updated to 7.4.27 (`symfony/error-handler`,
+  `http-foundation`, `http-kernel`, `mailer`, `mime`, `routing`) for the
+  advisories published on 2026-11-25 and 2026-12-16. Among them: client IP
+  spoofing through trusted forwarded headers (CVE-2026-149602,
+  CVE-2026-149622) and crafted multipart requests that create uploaded files
+  pointing to any server file (CVE-2026-149603).
+- `laravel/framework` updated from 13.39.0 to 13.49.0 for the advisories
+  published since 0.4.2, among them temporary signed URL expiration bypasses
+  (CVE-2026-142645, CVE-2026-142647), validation bypasses and generated URLs
+  that a forwarded prefix could point to another host. 13.49.0 also fixes a
+  file validation bypass with nested files.
+- `livewire/livewire` updated from 4.4.8 to 4.4.13: changing the host could
+  bypass persistent middleware. 4.4.13 adds further security fixes.
+- `guzzlehttp/guzzle` updated from 8.3.1 to 8.8.1 for several proxy handling
+  advisories, the latest being GHSA-jxpx-53gf-mvvw (a `Proxy` request header
+  used as the HTTP proxy on CLI application servers).
+- `predis/predis` updated from 3.7.0 to 3.8.2: TLS settings were not applied to
+  discovered cluster and replication nodes (GHSA-694h-p8j6-pw4j), and string
+  client options could be called as PHP functions (GHSA-wq5p-q267-q2qv). It
+  also fixes denial-of-service advisories.
+- `mtdowling/jmespath.php` updated from 2.9.2 to 2.11.0: its compiled runtime
+  could run a PHP file planted by another local user in the shared temporary
+  directory (GHSA-c9fr-hwjh-j52m).
+- `league/commonmark` 2.11.4 (among others GHSA-3jp3-hwvj-8g9p),
+  `nesbot/carbon` 3.16.1 and `vlucas/phpdotenv` 5.8.1 fix denial-of-service
+  advisories.
+- `es-toolkit` updated from 1.52.0 to 1.54.0 (GHSA-mc5p-3gj7-h877). It is an
+  optional npm dependency of a development tool.
+
+### Changed
+
+- Reload QueryProxy pages that were open during the upgrade: the Livewire
+  update changes the browser side too.
+
 ## [0.4.2] - 2026-11-05
 
 ### Changed
@@ -1414,7 +1479,9 @@ The first public release.
 - **Deployment** — zero-config `docker compose up` (app + worker + scheduler,
   SQLite default), published container image `ghcr.io/queryproxy/queryproxy`.
 
-[Unreleased]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.3...v0.4.4
+[0.4.3]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/QueryProxy/QueryProxy/compare/v0.3.3...v0.4.0

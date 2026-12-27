@@ -1067,14 +1067,20 @@ class SqlInspector
      * what PostgreSQL reads there.
      *
      * Text the lexer cannot read (see unreadableTextViolation()) is never
-     * split: reading it as no statement at all would be fail-open.
+     * split: reading it as no statement at all would be fail-open. Nor is
+     * text holding a NUL byte: lexicalView() refuses it for an inspection,
+     * and this refusal holds for a caller that splits without inspecting.
      *
      * @return list<string>
      *
-     * @throws InvalidArgumentException when the lexer cannot read $sql
+     * @throws InvalidArgumentException when the lexer cannot read $sql, or it holds a NUL byte
      */
     public function splitStatements(string $sql): array
     {
+        if (str_contains($sql, "\0")) {
+            throw new InvalidArgumentException(self::NUL_BYTE_VIOLATION);
+        }
+
         $tokens = $this->lexTokens($sql);
         $unreadable = $this->unreadableTextViolation($sql, $tokens);
 
@@ -9955,6 +9961,14 @@ class SqlInspector
      * stumbles over character after character (an unclosed "[", say).
      * Protected only so that a test can count the lexer passes.
      *
+     * A MariaDB executable comment ("/*M!...*\/") is read as one plain
+     * comment token running to the first closing marker, the way MySQL reads
+     * it. sql-parser 6.0.2 started splitting it like a MySQL executable
+     * comment (opener token, body lexed as SQL, separate closer), which would
+     * show the guard SQL that MySQL skips. Whether the body runs is decided
+     * here instead: on MariaDB resolveComments() respells the comment as
+     * "/*!...*\/" before the statement is judged.
+     *
      * @return list<Token>
      */
     protected function lex(string $sql): array
@@ -9962,6 +9976,33 @@ class SqlInspector
         $lexer = new class($sql) extends Lexer
         {
             public function error(string $msg, string $str = '', int $pos = 0, int $code = 0): void {}
+
+            public function parseComment(): ?Token
+            {
+                $start = $this->last;
+
+                if ($start + 3 >= $this->len
+                    || $this->str[$start] !== '/'
+                    || $this->str[$start + 1] !== '*'
+                    || $this->str[$start + 2] !== 'M'
+                    || $this->str[$start + 3] !== '!') {
+                    return parent::parseComment();
+                }
+
+                $token = '/*M!';
+                $this->last = $start + 3;
+
+                while (++$this->last < $this->len
+                    && ($this->str[$this->last - 1] !== '*' || $this->str[$this->last] !== '/')) {
+                    $token .= $this->str[$this->last];
+                }
+
+                if ($this->last < $this->len) {
+                    $token .= $this->str[$this->last];
+                }
+
+                return new Token($token, TokenType::Comment, Token::FLAG_COMMENT_C);
+            }
         };
 
         return $lexer->list->tokens;

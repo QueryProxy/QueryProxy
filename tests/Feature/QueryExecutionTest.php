@@ -555,6 +555,9 @@ test('an approved write request the current guard refuses is not run', function 
     'a NUL byte' => [
         "DELETE FROM customers\0 WHERE id = 1", DbDriver::Pgsql, [], 'NUL byte',
     ],
+    'a NUL byte on a SQLite target' => [
+        "DELETE FROM customers\0 WHERE id = 1", DbDriver::Sqlite, [], 'SQL must not contain a NUL byte',
+    ],
     // One statement to the old guard, which did not read dollar quotes: the
     // second one sat inside what it took for a string.
     'a statement that was hidden in a single write' => [
@@ -626,6 +629,7 @@ test('an approved read request the current guard refuses is not run', function (
     'a server-side file function' => ["SELECT pg_read_file('customers.conf')", DbDriver::Pgsql, 'pg_read_file()'],
     'a function that controls other sessions' => ['SELECT pg_terminate_backend(1)', DbDriver::Pgsql, 'pg_terminate_backend()'],
     'a NUL byte' => ["SELECT id FROM customers\0 WHERE id = 1", DbDriver::Pgsql, 'NUL byte'],
+    'a NUL byte on a SQLite target' => ["SELECT id FROM customers\0 WHERE id = 1", DbDriver::Sqlite, 'SQL must not contain a NUL byte'],
     'code loading' => ["SELECT load_extension('customers')", DbDriver::Sqlite, 'load_extension()'],
 ]);
 
