@@ -3,6 +3,7 @@
 use App\Enums\DbDriver;
 use App\Enums\StatementType;
 use App\Services\Sql\InspectionResult;
+use App\Services\Sql\MigrationInspectionResult;
 use App\Services\Sql\SqlInspector;
 use PhpMyAdmin\SqlParser\Token;
 use PhpMyAdmin\SqlParser\TokenType;
@@ -4616,3 +4617,328 @@ test('a verdict on a language literal reads as a verdict on a name when no liter
 
     expect($echo->invoke($inspector, [$verdict, 'other']))->toBe(['DO ... LANGUAGE foo is not allowed through QueryProxy: x.', 'other']);
 });
+
+// PostgreSQL reads each dollar-quoted body as one literal; the guard has to
+// see the statement that follows it, whatever the body holds.
+dataset('statements behind a dollar-quoted body', [
+    'a single quote' => "SELECT \$a\$'\$a\$; GRANT SELECT ON t TO PUBLIC; -- '",
+    'a double quote' => 'SELECT $a$"$a$; GRANT SELECT ON t TO PUBLIC; -- "',
+    'a line comment' => 'SELECT $a$--$a$; GRANT SELECT ON t TO PUBLIC',
+    'a block comment' => 'SELECT $a$/*$a$; GRANT SELECT ON t TO PUBLIC; -- */',
+    'a tag' => "SELECT \$tag_1\$'\$tag_1\$; GRANT SELECT ON t TO PUBLIC; -- '",
+    'a nested tag' => "SELECT \$a\$ \$b\$ ' \$a\$; GRANT SELECT ON t TO PUBLIC; -- '",
+    'an empty tag' => "SELECT \$\$'\$\$; GRANT SELECT ON t TO PUBLIC; -- '",
+    'a DELIMITER line' => "SELECT \$\$\nDELIMITER //\n\$\$; GRANT SELECT ON t TO PUBLIC",
+]);
+
+test('a statement behind a dollar-quoted body is seen in request mode', function (string $sql) {
+    $result = inspect($sql, DbDriver::Pgsql);
+
+    expect($result->statements)->toHaveCount(2)
+        ->and($result->violations)->toContain('Statement 2: GRANT statements are not allowed through QueryProxy.')
+        ->and(app(SqlInspector::class)->splitStatements($sql))->toHaveCount(2);
+})->with('statements behind a dollar-quoted body');
+
+test('a statement behind a dollar-quoted body is classified on its own in migration mode', function (string $sql) {
+    $result = app(SqlInspector::class)->inspectMigration($sql, DbDriver::Pgsql);
+
+    expect($result->statements)->toHaveCount(2)
+        ->and($result->statements[0]->type)->toBe(StatementType::Read)
+        ->and($result->statements[1]->type)->toBe(StatementType::Write)
+        ->and($result->violations)->toBe(['Statement 2: GRANT statements are not allowed through QueryProxy.']);
+})->with('statements behind a dollar-quoted body');
+
+test('a quote inside a dollar-quoted body of a definition changes nothing', function (string $sql, DbDriver $driver) {
+    $result = inspect($sql, $driver);
+
+    expect($result->violations)->toBe([])
+        ->and($result->statements)->toHaveCount(1)
+        ->and($result->statements[0]->preparedSql)->toBe($sql)
+        ->and($result->type())->toBe(StatementType::Write);
+})->with([
+    'a DO block' => ["DO \$\$ BEGIN RAISE NOTICE '%', 'it''s; done'; END \$\$", DbDriver::Pgsql],
+    'a DO block with a comment' => ["DO \$\$ BEGIN -- don't\n NULL; END \$\$", DbDriver::Pgsql],
+    'a function' => ["CREATE FUNCTION f() RETURNS text LANGUAGE sql AS \$f\$ SELECT 'it''s; -- /*' \$f\$", DbDriver::Pgsql],
+]);
+
+test('the guard reads a dollar-quoted string as a literal, not as code', function (string $sql, string $violation) {
+    expect(inspect($sql, DbDriver::Pgsql)->violations)->toContain($violation);
+})->with([
+    'a WHERE inside a value' => ['UPDATE t SET a = $$ WHERE $$', 'Statement 1: UPDATE without a WHERE clause is not allowed.'],
+    'a WHERE inside RETURNING' => ['DELETE FROM t RETURNING $$ WHERE $$', 'Statement 1: DELETE without a WHERE clause is not allowed.'],
+    'a setting name for set_config()' => ["SELECT set_config(\$\$role\$\$, 'postgres', false)", "Statement 1: set_config('role') is not allowed through QueryProxy: role changes the privileges or the user the session runs as."],
+]);
+
+test('a LIMIT written inside a dollar-quoted string is not a clause', function () {
+    $result = inspect('SELECT $$ LIMIT 5 $$ FROM t', DbDriver::Pgsql);
+
+    expect($result->violations)->toBe([])
+        ->and($result->statements[0]->preparedSql)->toBe("SELECT \$\$ LIMIT 5 \$\$ FROM t\nLIMIT 1000");
+});
+
+test('a dollar quote glued to a number or a parameter is refused', function (string $sql) {
+    expect(inspect($sql, DbDriver::Pgsql)->violations)
+        ->toContain('A dollar quote written directly after a number, a positional parameter or another dollar-quoted string is not allowed: PostgreSQL reads a dollar-quoted string there and QueryProxy does not. Put a space before it.');
+})->with([
+    'a number' => "SELECT 1\$\$'\$\$; GRANT SELECT ON t TO PUBLIC; -- '",
+    'a parameter' => "SELECT \$1\$\$'\$\$; GRANT SELECT ON t TO PUBLIC; -- '",
+    'another dollar-quoted string' => "SELECT \$\$a\$\$\$\$'\$\$; GRANT SELECT ON t TO PUBLIC; -- '",
+]);
+
+test('a dollar sign inside a name stays part of the name', function () {
+    expect(inspect('SELECT a$$b, c$x$ FROM t', DbDriver::Pgsql)->violations)->toBe([]);
+});
+
+test('SQL the guard and PostgreSQL would cut at different places is refused', function (string $sql) {
+    $result = inspect($sql, DbDriver::Pgsql);
+
+    expect($result->passes())->toBeFalse()
+        ->and($result->violations[0])->toStartWith('QueryProxy cannot tell where PostgreSQL ends a statement');
+})->with([
+    'a ; inside backticks' => 'SELECT 1 ` ; GRANT SELECT ON t TO PUBLIC; -- `',
+    'the DELIMITER command' => "SELECT 1\nDELIMITER //\n; GRANT SELECT ON t TO PUBLIC",
+    'a ; taken into a variable' => 'SELECT 1 @; SELECT 2',
+]);
+
+// "@", "?", ":" and "`" are operator signs to PostgreSQL; the lexer glues the
+// word or the "(" after them into one token.
+test('a call written directly after an operator sign is seen', function (string $expression) {
+    expect(inspect("SELECT {$expression} FROM t", DbDriver::Pgsql)->violations)
+        ->toContain("Statement 1: set_config('role') is not allowed through QueryProxy: role changes the privileges or the user the session runs as.");
+})->with([
+    '@' => "@set_config('role', 'x', false)",
+    '@@ after a string' => "'a'@@set_config('role', 'x', false)",
+    '@ and another sign' => "@~set_config('role', 'x', false)",
+    '@ and a comment' => "@@/* c */set_config/* c */('role', 'x', false)",
+    'a quoted name' => '@"set_config"(\'role\', \'x\', false)',
+    'a Unicode name' => '@U&"set\005Fconfig"(\'role\', \'x\', false)',
+    'an array slice' => "(ARRAY[1])[1:set_config('role', 'x', false)::int]",
+    '??' => "data ??set_config('role', 'x', false)",
+    'backticks around it' => "x ` set_config('role', 'x', false) ` y",
+]);
+
+test('a call written directly after an operator sign is seen inside a body too', function (string $sql) {
+    expect(implode("\n", inspect($sql, DbDriver::Pgsql)->violations))->toContain("set_config('role') is not allowed through QueryProxy");
+})->with([
+    'a DO block' => "DO \$\$ BEGIN PERFORM 'a'@@set_config('role', 'x', false); END \$\$",
+    'a function' => "CREATE FUNCTION f() RETURNS void LANGUAGE sql AS \$\$ SELECT @set_config('role', 'x', false) \$\$",
+    'EXPLAIN ANALYZE' => "EXPLAIN ANALYZE SELECT @set_config('role', 'x', false)",
+]);
+
+test('an operator sign before "(" does not take the parenthesis with it', function (string $sql) {
+    expect(inspect($sql, DbDriver::Pgsql)->violations)
+        ->toContain('Statement 1: DELETE without a WHERE clause is not allowed.');
+})->with([
+    '@(' => 'WITH a AS (SELECT @(1) AS x), b AS (DELETE FROM t RETURNING *) SELECT * FROM a',
+    ':(' => 'WITH a AS (SELECT ARRAY[1,2][1:(2)] AS x), b AS (DELETE FROM t RETURNING *) SELECT * FROM a',
+]);
+
+test('the PostgreSQL operators built on those signs still pass', function (string $sql) {
+    expect(inspect($sql, DbDriver::Pgsql)->violations)->toBe([]);
+})->with([
+    'text search' => "SELECT * FROM t WHERE doc @@to_tsquery('english', 'x')",
+    'jsonb keys' => "SELECT data ?| array['a'], data ?& array['b'], data @? '$.a' FROM t",
+    'containment' => "SELECT * FROM t WHERE tags @>ARRAY['a'] AND tags <@ARRAY['b']",
+    'casts and slices' => 'SELECT a::text, arr[1:2], arr[lo:hi], arr[2:] FROM t',
+    'a column named delimiter' => "BEGIN; UPDATE t SET delimiter = ',' WHERE id = 1; COMMIT",
+]);
+
+test('the reading of MySQL and MariaDB SQL is unchanged by dollar signs and variables', function (DbDriver $driver) {
+    $result = app(SqlInspector::class)->inspectMigration("SET @a$$ = 1;\nSELECT @a$$, @b:=(2), 'x' FROM t;\nUPDATE t SET c = '$$;' WHERE d = @a$$", $driver);
+
+    expect($result->violations)->toBe([])
+        ->and(array_map(fn ($statement) => $statement->type, $result->statements))
+        ->toBe([StatementType::Write, StatementType::Read, StatementType::Write]);
+})->with([DbDriver::Mysql, DbDriver::Mariadb]);
+
+/*
+ * Client encoding: the guard reads UTF-8. Under SJIS and its kin the server
+ * ends a string where the guard does not.
+ */
+function encodingRefusals(InspectionResult|MigrationInspectionResult $result): array
+{
+    return array_values(array_filter(
+        $result->violations,
+        fn (string $violation): bool => str_contains($violation, 'QueryProxy reads the SQL as UTF-8'),
+    ));
+}
+
+test('a hidden call after an encoding change is refused', function (string $sql, DbDriver $driver) {
+    expect(encodingRefusals(inspect($sql, $driver)))->toHaveCount(1)
+        ->and(encodingRefusals(app(SqlInspector::class)->inspectMigration($sql, $driver)))->toHaveCount(1);
+})->with([
+    'pgsql' => ["BEGIN; SET LOCAL client_encoding = 'SJIS'; SELECT E'Á\\', pg_read_file(\$\$x\$\$) -- '; COMMIT;", DbDriver::Pgsql],
+    'mysql' => ["BEGIN; SET NAMES sjis; SELECT 'Á\\', load_file(\"x\") -- '; COMMIT;", DbDriver::Mysql],
+    'mariadb' => ["BEGIN; SET NAMES sjis; SELECT 'Á\\', load_file(\"x\") -- '; COMMIT;", DbDriver::Mariadb],
+]);
+
+test('every PostgreSQL way of leaving UTF-8 is refused', function (string $sql) {
+    expect(encodingRefusals(inspect($sql, DbDriver::Pgsql)))->not->toBeEmpty();
+})->with([
+    'SET' => "SET client_encoding = 'SJIS'",
+    'SET TO, bare' => 'SET client_encoding TO latin1',
+    'SET SESSION' => "SET SESSION client_encoding = 'SQL_ASCII'",
+    'a quoted setting name' => 'SET "CLIENT_ENCODING" = \'SJIS\'',
+    'a Unicode setting name' => 'SET U&"client\005Fencoding" = \'SJIS\'',
+    'DEFAULT' => 'SET client_encoding TO DEFAULT',
+    'an escape string' => "SET client_encoding = E'SJIS'",
+    'a continued string' => "SET client_encoding = 'utf' '8'",
+    'SET NAMES' => "SET NAMES 'SJIS'",
+    'SET NAMES alone' => 'SET NAMES',
+    'RESET' => 'RESET client_encoding',
+    'RESET NAMES' => 'RESET NAMES',
+    'set_config()' => "SELECT set_config('client_encoding', 'SJIS', false)",
+    'set_config() with a computed value' => "SELECT set_config('client_encoding', current_setting('x'), false)",
+    'set_config() with a named value' => "SELECT set_config('client_encoding', new_value => 'SJIS', is_local => false)",
+    'a DO block' => "DO \$\$ BEGIN SET client_encoding = 'SJIS'; END \$\$",
+    'set_config() in a DO block' => "DO \$\$ BEGIN PERFORM set_config('client_encoding', 'SJIS', true); END \$\$",
+    'a function setting' => "CREATE FUNCTION f() RETURNS void LANGUAGE sql SET client_encoding = 'SJIS' AS \$\$ SELECT 1 \$\$",
+    'a database setting' => "ALTER DATABASE d SET client_encoding = 'SJIS'",
+    'a database setting FROM CURRENT' => 'ALTER DATABASE d SET client_encoding FROM CURRENT',
+    'a role setting' => "ALTER ROLE app SET client_encoding = 'SJIS'",
+]);
+
+test('every MySQL and MariaDB way of leaving UTF-8 is refused', function (string $sql) {
+    foreach ([DbDriver::Mysql, DbDriver::Mariadb] as $driver) {
+        expect(encodingRefusals(inspect($sql, $driver)))->not->toBeEmpty();
+    }
+})->with([
+    'SET NAMES' => 'SET NAMES sjis',
+    'SET NAMES latin1' => 'SET NAMES latin1',
+    'SET NAMES DEFAULT' => 'SET NAMES DEFAULT',
+    'SET CHARACTER SET' => 'SET CHARACTER SET sjis',
+    'SET CHARSET' => 'SET CHARSET gbk',
+    'character_set_client' => 'SET character_set_client = big5',
+    'a system variable' => "SET @@session.character_set_client = 'cp932'",
+    'character_set_connection' => 'SET character_set_connection := sjis',
+    'collation_connection' => 'SET collation_connection = sjis_japanese_ci',
+    'a value from a variable' => 'SET character_set_client = @saved',
+    'later in a list' => 'SET autocommit = 1, NAMES sjis',
+    'after a UTF-8 assignment' => 'SET NAMES utf8mb4, character_set_client = sjis',
+]);
+
+test('assignments that keep the client encoding at UTF-8 pass', function (string $sql, DbDriver $driver) {
+    expect(inspect($sql, $driver)->violations)->toBe([]);
+})->with([
+    'pgsql SET' => ["SET client_encoding = 'UTF8'", DbDriver::Pgsql],
+    'pgsql spelled with a hyphen' => ["SET LOCAL client_encoding TO 'utf-8'", DbDriver::Pgsql],
+    'pgsql SET NAMES' => ["SET NAMES 'UTF8'", DbDriver::Pgsql],
+    'pgsql set_config()' => ["SELECT set_config('client_encoding', 'UTF8', false)", DbDriver::Pgsql],
+    'pgsql in a DO block' => ["DO \$\$ BEGIN SET client_encoding = 'UTF-8'; END \$\$", DbDriver::Pgsql],
+    'pgsql database setting' => ['ALTER DATABASE d SET client_encoding TO utf8', DbDriver::Pgsql],
+    'pgsql RESET ALL' => ['RESET ALL', DbDriver::Pgsql],
+    'pgsql a schema called names' => ['SET search_path = app, names', DbDriver::Pgsql],
+    'mysql SET NAMES with a collation' => ["SET NAMES 'utf8mb4' COLLATE 'utf8mb4_unicode_ci'", DbDriver::Mysql],
+    'mariadb SET CHARACTER SET' => ['SET CHARACTER SET utf8mb4', DbDriver::Mariadb],
+    'mysql character_set_results' => ['SET character_set_results = latin1', DbDriver::Mysql],
+    'mysql a user variable' => ["SET @client_encoding = 'sjis'", DbDriver::Mysql],
+    'mysql columns of these names' => ["BEGIN; UPDATE t SET names = 'x', client_encoding = 'sjis' WHERE id = 1; COMMIT", DbDriver::Mysql],
+]);
+
+test('the head of a pg_dump file passes in migration mode', function () {
+    $result = app(SqlInspector::class)->inspectMigration(<<<'SQL'
+        SET statement_timeout = 0;
+        SET client_encoding = 'UTF8';
+        SET standard_conforming_strings = on;
+        SELECT pg_catalog.set_config('search_path', '', false);
+        CREATE TABLE public.t (id int);
+        SQL, DbDriver::Pgsql);
+
+    expect($result->violations)->toBe([])
+        ->and($result->statements)->toHaveCount(5);
+});
+
+// PDO pgsql sends the text only up to a NUL byte, so the server would run less
+// than was judged.
+dataset('SQL holding a NUL byte', [
+    'at the start' => "\0SELECT 1",
+    'in the middle' => "DELETE FROM t\0 WHERE id = 1",
+    'at the end' => "SELECT 1\0",
+    'in a comment' => "SELECT 1 /* \0 */",
+    'in a line comment' => "SELECT 1 -- \0\n",
+    'in a literal' => "SELECT 'a\0b'",
+]);
+
+const NUL_REFUSAL = 'SQL must not contain a NUL byte: a database driver may cut the text there, so the server would run something other than what QueryProxy checked.';
+
+test('SQL holding a NUL byte is refused on every driver', function (string $sql) {
+    foreach ([...DbDriver::cases(), null] as $driver) {
+        $result = inspect($sql, $driver);
+
+        expect($result->violations)->toBe([NUL_REFUSAL])
+            ->and($result->statements)->toBe([]);
+    }
+})->with('SQL holding a NUL byte');
+
+test('a migration holding a NUL byte is refused', function (string $sql) {
+    foreach ([DbDriver::Pgsql, DbDriver::Mysql, DbDriver::Mariadb] as $driver) {
+        $result = app(SqlInspector::class)->inspectMigration($sql, $driver);
+
+        expect($result->violations)->toBe([NUL_REFUSAL])
+            ->and($result->passes())->toBeFalse();
+    }
+})->with('SQL holding a NUL byte');
+
+function standardStringsRefusals(InspectionResult|MigrationInspectionResult $result): array
+{
+    return array_values(array_filter(
+        $result->violations,
+        fn (string $violation): bool => str_contains($violation, 'standard_conforming_strings'),
+    ));
+}
+
+test('every way of turning standard_conforming_strings off is refused', function (string $sql) {
+    expect(standardStringsRefusals(inspect($sql, DbDriver::Pgsql)))->not->toBeEmpty()
+        ->and(standardStringsRefusals(app(SqlInspector::class)->inspectMigration($sql, DbDriver::Pgsql)))->not->toBeEmpty();
+})->with([
+    'SET' => 'SET standard_conforming_strings = off',
+    'SET LOCAL' => 'SET LOCAL standard_conforming_strings TO false',
+    'SET SESSION, quoted value' => "SET SESSION standard_conforming_strings = 'off'",
+    'a number' => 'SET standard_conforming_strings = 0',
+    'a quoted name' => 'SET "standard_conforming_strings" = off',
+    'DEFAULT' => 'SET standard_conforming_strings TO DEFAULT',
+    'an escape string' => "SET standard_conforming_strings = E'on'",
+    'RESET' => 'RESET standard_conforming_strings',
+    'set_config()' => "SELECT set_config('standard_conforming_strings', 'off', false)",
+    'set_config() with a computed value' => "SELECT set_config('standard_conforming_strings', current_setting('x'), true)",
+    'a DO block' => 'DO $$ BEGIN SET LOCAL standard_conforming_strings = off; END $$',
+    'set_config() in a DO block' => "DO \$\$ BEGIN PERFORM set_config('standard_conforming_strings', 'off', true); END \$\$",
+    'a function setting' => 'CREATE FUNCTION f() RETURNS void LANGUAGE sql SET standard_conforming_strings = off AS $$ SELECT 1 $$',
+    'a database setting' => 'ALTER DATABASE d SET standard_conforming_strings TO off',
+    'a database setting FROM CURRENT' => 'ALTER DATABASE d SET standard_conforming_strings FROM CURRENT',
+    'a role setting' => 'ALTER ROLE app SET standard_conforming_strings TO off',
+]);
+
+test('a body that would be read two ways cannot turn standard_conforming_strings off', function () {
+    // With the setting off, "'a\''" is a whole string and pg_reload_conf() is code.
+    $sql = "BEGIN; SET LOCAL standard_conforming_strings = off; DO \$\$ BEGIN PERFORM 'a\\''; PERFORM pg_reload_conf(); -- ' ;\n PERFORM 1; END \$\$; COMMIT";
+
+    expect(standardStringsRefusals(inspect($sql, DbDriver::Pgsql)))->toHaveCount(1);
+});
+
+test('keeping standard_conforming_strings on passes', function (string $sql) {
+    expect(inspect($sql, DbDriver::Pgsql)->violations)->toBe([]);
+})->with([
+    'SET' => 'SET standard_conforming_strings = on',
+    'SET TO, quoted' => "SET LOCAL standard_conforming_strings TO 'on'",
+    'true' => 'SET standard_conforming_strings = true',
+    'set_config()' => "SELECT set_config('standard_conforming_strings', 'on', false)",
+    'a DO block' => 'DO $$ BEGIN SET standard_conforming_strings = on; END $$',
+    'a function setting' => 'CREATE FUNCTION f() RETURNS void LANGUAGE sql SET standard_conforming_strings = on AS $$ SELECT 1 $$',
+    'a database setting' => "ALTER DATABASE d SET standard_conforming_strings TO 'on'",
+]);
+
+// Token positions count characters; the clause is cut out by bytes.
+test('the LIMIT guard cuts at the right byte after multibyte text', function (string $sql, DbDriver $driver, string $prepared) {
+    $result = inspect($sql, $driver);
+
+    expect($result->violations)->toBe([])
+        ->and($result->statements[0]->preparedSql)->toBe($prepared);
+})->with([
+    'a clamped LIMIT' => ["SELECT 'é' FROM t LIMIT 999999", DbDriver::Pgsql, "SELECT 'é' FROM t LIMIT 10000"],
+    'a clamped offset-count LIMIT' => ["SELECT 'ğüş' FROM t LIMIT 5, 999999", DbDriver::Mysql, "SELECT 'ğüş' FROM t LIMIT 5, 10000"],
+    'a LIMIT ALL' => ["SELECT '€€' FROM t LIMIT ALL", DbDriver::Pgsql, "SELECT '€€' FROM t LIMIT 10000"],
+    'a LIMIT added before a locking clause' => ["SELECT 'éé' FROM t FOR UPDATE", DbDriver::Pgsql, "SELECT 'éé' FROM t\nLIMIT 1000\nFOR UPDATE"],
+    'a clamped TOP' => ['/* Çağrı */ SELECT TOP 999999 * FROM t', DbDriver::Sqlsrv, '/* Çağrı */ SELECT TOP 10000 * FROM t'],
+    'an added TOP' => ['/* Çağrı */ SELECT * FROM t', DbDriver::Sqlsrv, '/* Çağrı */ SELECT TOP (1000) * FROM t'],
+]);

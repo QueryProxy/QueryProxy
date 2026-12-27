@@ -9,6 +9,11 @@
  * MySQL and MariaDB keep the prepared path; a "?" in their literals, comments
  * and stored routines runs as before.
  *
+ * The guard refuses the scripts the executor is defended against here, so
+ * those tests put a guard in front of it that lets them through (see
+ * acceptClientEncodingChanges() and readOneStatementPerLine()); the guard's own
+ * refusal has tests of its own.
+ *
  * Group "integration"; skipped without QUERYPROXY_IT_* or on another driver.
  */
 
@@ -16,6 +21,10 @@ use App\Enums\DbDriver;
 use App\Enums\MigrationRunStatus;
 use App\Enums\MigrationStepStatus;
 use App\Enums\MigrationTxMode;
+use App\Enums\StatementType;
+use App\Services\Sql\MigrationInspectionResult;
+use App\Services\Sql\SqlInspector;
+use App\Services\Sql\StatementInfo;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Notification;
 use Tests\Integration\IntegrationTarget;
@@ -44,6 +53,89 @@ afterEach(function () {
         $this->it->stop();
     }
 });
+
+/** The real guard without its client encoding rule. */
+function acceptClientEncodingChanges(): void
+{
+    app()->instance(SqlInspector::class, new class extends SqlInspector
+    {
+        public function inspectMigration(string $sql, DbDriver $driver): MigrationInspectionResult
+        {
+            $result = parent::inspectMigration($sql, $driver);
+            $others = array_values(array_filter(
+                $result->violations,
+                fn (string $violation): bool => ! str_contains($violation, 'QueryProxy reads the SQL as UTF-8'),
+            ));
+
+            return new MigrationInspectionResult($result->statements, $others, $others === [] ? MigrationTxMode::Transactional : null);
+        }
+    });
+}
+
+/** A guard that takes each line for one write, as one that misreads the quoting would. */
+function readOneStatementPerLine(): void
+{
+    app()->instance(SqlInspector::class, new class extends SqlInspector
+    {
+        public function inspectMigration(string $sql, DbDriver $driver): MigrationInspectionResult
+        {
+            $statements = array_map(function (string $line): StatementInfo {
+                $line = rtrim($line, ';');
+
+                return new StatementInfo($line, $line, StatementType::Write, false);
+            }, explode("\n", $sql));
+
+            return new MigrationInspectionResult($statements, [], MigrationTxMode::Transactional);
+        }
+    });
+}
+
+const SECOND_COMMAND_SCRIPT = "INSERT INTO {m1} (note) VALUES (\$a\$'\$a\$); GRANT SELECT ON {m1} TO PUBLIC; -- '";
+
+/*
+ * Read as UTF-8, the second command of these is text inside a string. The
+ * server, reading the same bytes under the changed session, ends the string
+ * early. SHIFT_JIS_2004 turns the two bytes after the first one of "Á_" into
+ * a "\".
+ */
+function clientEncodingScripts(): array
+{
+    return [
+        'a hidden INSERT' => [<<<'SQL'
+            SET client_encoding = 'SHIFT_JIS_2004';
+            INSERT INTO {m1} VALUES (E'Á_\'); INSERT INTO {m1} VALUES ($$second$$); -- ')
+            SQL],
+        'a hidden INSERT next to a ? operator' => [<<<'SQL'
+            SET client_encoding = 'SHIFT_JIS_2004';
+            INSERT INTO {m1} VALUES (concat('{}'::jsonb ? 'k', E'Á_\')); INSERT INTO {m1} VALUES ($$second$$); -- '))
+            SQL],
+        // The COMMIT would end the executor's transaction: the failure after it must still leave nothing.
+        'a hidden COMMIT' => [<<<'SQL'
+            SET client_encoding = 'SHIFT_JIS_2004';
+            INSERT INTO {m1} VALUES (E'Á_\'); COMMIT; -- ');
+            INSERT INTO {m9} VALUES (1)
+            SQL],
+        'a hidden COMMIT next to a ? operator' => [<<<'SQL'
+            SET client_encoding = 'SHIFT_JIS_2004';
+            INSERT INTO {m1} VALUES (concat('{}'::jsonb ? 'k', E'Á_\')); COMMIT; -- '));
+            INSERT INTO {m9} VALUES (1)
+            SQL],
+        'no backslash in the script' => [<<<'SQL'
+            SET backslash_quote = on;
+            SET client_encoding = 'SHIFT_JIS_2004';
+            INSERT INTO {m1} SELECT concat(E'Á_', ' ); INSERT INTO {m1} VALUES ($$second$$); -- ')
+            SQL],
+        'no backslash, next to a ? operator' => [<<<'SQL'
+            SET backslash_quote = on;
+            SET client_encoding = 'SHIFT_JIS_2004';
+            INSERT INTO {m1} SELECT concat('{}'::jsonb ? 'k', E'Á_', ' ); INSERT INTO {m1} VALUES ($$second$$); -- ')
+            SQL],
+        'the encoding set through set_config()' => [<<<'SQL'
+            SELECT set_config('client_encoding', 'SHIFT_JIS_2004', true);
+            INSERT INTO {m1} VALUES (concat('{}'::jsonb ? 'k', E'Á_\')); INSERT INTO {m1} VALUES ($$second$$); -- '))
+            SQL],
+    ];
+}
 
 test('PostgreSQL: the jsonb ? operators run and the affected rows are recorded', function () {
     if (IntegrationTarget::driver() !== DbDriver::Pgsql) {
@@ -114,16 +206,17 @@ test('PostgreSQL: a statement the guard did not see is still refused by the serv
     }
 
     $w = $this->world;
+    readOneStatementPerLine();
 
     $w->publish('CREATE TABLE {m1} (note TEXT)');
-    // The guard's splitter reads the quote inside $a$...$a$ as the start of a string and sees one INSERT.
-    $w->publish("INSERT INTO {m1} (note) VALUES (\$a\$'\$a\$); GRANT SELECT ON {m1} TO PUBLIC; -- '");
+    $w->publish(SECOND_COMMAND_SCRIPT);
 
     $run = $w->apply();
     $step = $w->step($run, 2);
     $granted = $this->it->admin()->selectOne("SELECT has_table_privilege('public', ?, 'SELECT') AS granted", [$this->it->table('m1')]);
 
     expect($step->status)->toBe(MigrationStepStatus::NotApplied)
+        ->and($step->statements)->not->toBeEmpty()
         ->and($granted->granted)->toBeFalse()
         ->and($this->it->admin()->table($this->it->table('m1'))->count())->toBe(0);
 });
@@ -152,18 +245,14 @@ test('PostgreSQL: only a statement with a ? operator goes without a server-side 
         ->toEqual(['operator' => 0, 'none' => 1, 'literal ?' => 1, 'comment' => 1]);
 });
 
-/*
- * The guard reads UTF-8 and sees the second command of these as text inside a
- * string. The server, reading the same bytes under the changed session, ends
- * the string early. SHIFT_JIS_2004 turns the two bytes after the first one of
- * "Á_" into a "\".
- */
 test('PostgreSQL: no hidden command runs after the session changes how text is read', function (string $script) {
     if (IntegrationTarget::driver() !== DbDriver::Pgsql) {
         $this->markTestSkipped('PostgreSQL only.');
     }
 
     $w = $this->world;
+    // The guard refuses the backslash in that script before any setting rule.
+    str_starts_with($script, 'SET standard_conforming_strings') ? readOneStatementPerLine() : acceptClientEncodingChanges();
 
     $w->publish('CREATE TABLE {m1} (note TEXT)');
     $w->publish($script);
@@ -172,41 +261,11 @@ test('PostgreSQL: no hidden command runs after the session changes how text is r
 
     expect($w->step($run, 1)->status)->toBe(MigrationStepStatus::Applied)
         ->and($w->step($run, 2)->status)->toBe(MigrationStepStatus::NotApplied)
+        // The executor sent it: the refusal is not the guard's.
+        ->and($w->step($run, 2)->statements)->not->toBeEmpty()
         ->and($this->it->admin()->table($this->it->table('m1'))->count())->toBe(0);
 })->with([
-    'a hidden INSERT' => [<<<'SQL'
-        SET client_encoding = 'SHIFT_JIS_2004';
-        INSERT INTO {m1} VALUES (E'Á_\'); INSERT INTO {m1} VALUES ($$second$$); -- ')
-        SQL],
-    'a hidden INSERT next to a ? operator' => [<<<'SQL'
-        SET client_encoding = 'SHIFT_JIS_2004';
-        INSERT INTO {m1} VALUES (concat('{}'::jsonb ? 'k', E'Á_\')); INSERT INTO {m1} VALUES ($$second$$); -- '))
-        SQL],
-    // The COMMIT would end the executor's transaction: the failure after it must still leave nothing.
-    'a hidden COMMIT' => [<<<'SQL'
-        SET client_encoding = 'SHIFT_JIS_2004';
-        INSERT INTO {m1} VALUES (E'Á_\'); COMMIT; -- ');
-        INSERT INTO {m9} VALUES (1)
-        SQL],
-    'a hidden COMMIT next to a ? operator' => [<<<'SQL'
-        SET client_encoding = 'SHIFT_JIS_2004';
-        INSERT INTO {m1} VALUES (concat('{}'::jsonb ? 'k', E'Á_\')); COMMIT; -- '));
-        INSERT INTO {m9} VALUES (1)
-        SQL],
-    'no backslash in the script' => [<<<'SQL'
-        SET backslash_quote = on;
-        SET client_encoding = 'SHIFT_JIS_2004';
-        INSERT INTO {m1} SELECT concat(E'Á_', ' ); INSERT INTO {m1} VALUES ($$second$$); -- ')
-        SQL],
-    'no backslash, next to a ? operator' => [<<<'SQL'
-        SET backslash_quote = on;
-        SET client_encoding = 'SHIFT_JIS_2004';
-        INSERT INTO {m1} SELECT concat('{}'::jsonb ? 'k', E'Á_', ' ); INSERT INTO {m1} VALUES ($$second$$); -- ')
-        SQL],
-    'the encoding set through set_config()' => [<<<'SQL'
-        SELECT set_config('client_encoding', 'SHIFT_JIS_2004', true);
-        INSERT INTO {m1} VALUES (concat('{}'::jsonb ? 'k', E'Á_\')); INSERT INTO {m1} VALUES ($$second$$); -- '))
-        SQL],
+    ...clientEncodingScripts(),
     'standard_conforming_strings off' => [<<<'SQL'
         SET standard_conforming_strings = off;
         INSERT INTO {m1} VALUES (concat('{}'::jsonb ? 'k', 'a\', ')); INSERT INTO {m1} VALUES ($$second$$); -- '))
@@ -224,6 +283,7 @@ test('PostgreSQL: a replaced current_setting() does not vouch for the session', 
     }
 
     $w = $this->world;
+    acceptClientEncodingChanges();
     $database = $this->it->table('replaced');
     $this->it->admin()->unprepared("CREATE DATABASE {$database} TEMPLATE template0 ENCODING 'UTF8'");
 
@@ -244,6 +304,7 @@ test('PostgreSQL: a replaced current_setting() does not vouch for the session', 
 
         expect($w->step($run, 1)->status)->toBe(MigrationStepStatus::Applied)
             ->and($w->step($run, 2)->status)->toBe(MigrationStepStatus::NotApplied)
+            ->and($w->step($run, 2)->statements)->not->toBeEmpty()
             ->and($target->table($this->it->table('m1'))->count())->toBe(0);
     } finally {
         DB::purge('it_admin_replaced');
@@ -268,6 +329,7 @@ test('PostgreSQL: a statement that changes the encoding itself is still read as 
     }
 
     $w = $this->world;
+    acceptClientEncodingChanges();
 
     $w->publish('CREATE TABLE {m1} (note TEXT)');
     // The server converts the whole message before it runs set_config(), so this is one INSERT of one string.
@@ -280,6 +342,34 @@ test('PostgreSQL: a statement that changes the encoding itself is still read as 
     expect($w->step($run, 2)->error_message)->toBeNull()
         ->and($w->step($run, 2)->status)->toBe(MigrationStepStatus::Applied)
         ->and($this->it->admin()->table($this->it->table('m1'))->count())->toBe(1);
+});
+
+test('PostgreSQL: the guard itself refuses each script that changes the encoding', function (string $script) {
+    $result = app(SqlInspector::class)->inspectMigration(strtr($script, ['{m1}' => 'm1', '{m9}' => 'm9']), DbDriver::Pgsql);
+
+    expect($result->passes())->toBeFalse()
+        ->and($result->violations)->not->toBeEmpty()
+        ->each->toContain('QueryProxy reads the SQL as UTF-8');
+})->with([
+    ...clientEncodingScripts(),
+    'the encoding changed by the statement itself' => [<<<'SQL'
+        INSERT INTO {m1} VALUES (concat(set_config('client_encoding', 'SHIFT_JIS_2004', false), 'x'))
+        SQL],
+]);
+
+test('PostgreSQL: the guard itself refuses to turn standard_conforming_strings off', function () {
+    $result = app(SqlInspector::class)->inspectMigration('SET standard_conforming_strings = off', DbDriver::Pgsql);
+
+    expect($result->passes())->toBeFalse()
+        ->and($result->violations)->toHaveCount(1)
+        ->and($result->violations[0])->toStartWith('Statement 1: SET standard_conforming_strings is not allowed');
+});
+
+test('PostgreSQL: the guard itself sees the command behind a dollar-quoted string', function () {
+    $result = app(SqlInspector::class)->inspectMigration(strtr(SECOND_COMMAND_SCRIPT, ['{m1}' => 'm1']), DbDriver::Pgsql);
+
+    expect($result->statements)->toHaveCount(2)
+        ->and($result->violations)->toBe(['Statement 2: GRANT statements are not allowed through QueryProxy.']);
 });
 
 test('MySQL / MariaDB: a ? in a literal or a comment runs and the affected rows are recorded', function () {

@@ -69,6 +69,25 @@ use PhpMyAdmin\SqlParser\TokenType;
  *    PostgreSQL, and when the driver is unknown, a listed name is rejected
  *    in every scope: plain SET, SET SESSION and SET LOCAL alike.
  *
+ * The guard reads the SQL as UTF-8, so a statement that moves the client
+ * encoding away from it is refused on PostgreSQL, MySQL and MariaDB: SET
+ * client_encoding / NAMES / CHARACTER SET / character_set_client /
+ * character_set_connection / collation_connection with anything but a UTF-8
+ * value written out, their RESET and DEFAULT forms, set_config() and the SET
+ * clause of a function or database. PostgreSQL's standard_conforming_strings
+ * may only be set to on, by the same paths: with it off a "\" in a '...'
+ * string escapes, and the guard reads it as an ordinary character. See
+ * textReadingViolations().
+ *
+ * SQL holding a NUL byte is refused on every driver.
+ *
+ * The lexer reads MySQL, so the text is read again where PostgreSQL differs
+ * (see readTokens()): a dollar-quoted string is one opaque literal to every
+ * token check, and an "@", "?" or ":" operator does not take the function
+ * name or the "(" after it into its own token. SQL whose statement boundaries
+ * the lexer and PostgreSQL would not place alike is refused (see
+ * statementBoundaryViolation()).
+ *
  * Seven more things are refused outright, because each one raises what the
  * session may do or lifts the read-only defence, and none has a use that
  * needs a person's approval to be worth the risk:
@@ -554,7 +573,34 @@ class SqlInspector
      */
     private const MYSQL_READ_ONLY_VARIABLES = ['transaction_read_only', 'tx_read_only'];
 
+    /**
+     * The settings that change how the server reads the SQL text, per dialect
+     * family. MySQL's character_set_connection (and the collation that sets
+     * it) is here too: a statement prepared from a variable is parsed in it.
+     */
+    private const TEXT_READING_VARIABLES = [
+        'pg' => ['client_encoding', 'standard_conforming_strings'],
+        'mysql' => ['character_set_client', 'character_set_connection', 'collation_connection'],
+    ];
+
+    private const CLIENT_ENCODING_MESSAGE = 'is not allowed through QueryProxy unless it names UTF-8 (UTF8 on PostgreSQL, utf8mb4 or utf8 on MySQL / MariaDB): QueryProxy reads the SQL as UTF-8, and under another client encoding the server reads the same bytes differently.';
+
+    private const CLIENT_ENCODING_RESET_MESSAGE = "is not allowed through QueryProxy: it hands the client encoding back to the server's default. QueryProxy reads the SQL as UTF-8, and under another client encoding the server reads the same bytes differently; write SET client_encoding = 'UTF8' instead.";
+
+    /** The values of standard_conforming_strings that leave it on. */
+    private const ENABLED_SETTING_VALUES = ['on', 'true', 'yes', '1'];
+
+    private const STANDARD_STRINGS_MESSAGE = "is not allowed through QueryProxy unless it is on: with standard_conforming_strings off PostgreSQL reads a backslash in a '...' string as an escape and QueryProxy does not, so code can hide in what looks like text.";
+
+    private const STANDARD_STRINGS_RESET_MESSAGE = "is not allowed through QueryProxy: it hands standard_conforming_strings back to the server's default, and with it off PostgreSQL reads a backslash in a '...' string as an escape; write SET standard_conforming_strings = on instead.";
+
+    private const GLUED_DOLLAR_QUOTE_VIOLATION = 'A dollar quote written directly after a number, a positional parameter or another dollar-quoted string is not allowed: PostgreSQL reads a dollar-quoted string there and QueryProxy does not. Put a space before it.';
+
+    private const STATEMENT_BOUNDARY_VIOLATION = 'QueryProxy cannot tell where PostgreSQL ends a statement in this SQL (it holds a ";" the two read differently, inside backticks or after the word DELIMITER, for one), so it cannot inspect it safely.';
+
     private const INVALID_UTF8_VIOLATION = 'SQL must be valid UTF-8.';
+
+    private const NUL_BYTE_VIOLATION = 'SQL must not contain a NUL byte: a database driver may cut the text there, so the server would run something other than what QueryProxy checked.';
 
     private const UNREADABLE_SQL_VIOLATION = 'QueryProxy could not read this SQL: the lexer found no statement in text that is not empty.';
 
@@ -728,6 +774,8 @@ class SqlInspector
         } finally {
             if (--$this->inspectDepth === 0) {
                 $this->lexedTokens = [];
+                $this->guardTokens = [];
+                $this->readingDriver = null;
                 $this->byteOffsetsSql = null;
                 $this->byteOffsets = null;
             }
@@ -736,6 +784,8 @@ class SqlInspector
 
     private function inspectRequest(string $sql, ?DbDriver $driver, bool $migration = false): InspectionResult
     {
+        $this->readingDriver = $driver;
+
         [$sql, $lexicalViolation] = $this->lexicalView($sql, $driver);
 
         if ($lexicalViolation !== null) {
@@ -839,6 +889,12 @@ class SqlInspector
      */
     private function lexicalView(string $sql, ?DbDriver $driver): array
     {
+        // PDO pgsql sends the text only up to a NUL byte: "DELETE FROM t\0
+        // WHERE id = 1" loses its WHERE. Refused wherever it stands.
+        if (str_contains($sql, "\0")) {
+            return [$sql, self::NUL_BYTE_VIOLATION];
+        }
+
         // Checked on the text as sent: resolving the comments could drop the
         // bytes the lexer cannot read, and the server would still get them.
         if (! mb_check_encoding($sql, 'UTF-8')) {
@@ -864,7 +920,8 @@ class SqlInspector
         if ($lexicalViolation === null) {
             $tokens = $this->lexTokens($sql);
             $lexicalViolation = $this->unicodeWhitespaceViolation($sql, $driver, $dialectRanges, $tokens)
-                ?? $this->unreadableTextViolation($sql, $tokens);
+                ?? $this->unreadableTextViolation($sql, $tokens)
+                ?? $this->statementBoundaryViolation($sql, $driver, $tokens);
         }
 
         return [$sql, $lexicalViolation];
@@ -1003,11 +1060,11 @@ class SqlInspector
      * dropping empty / comment-only segments.
      *
      * The lexer is MySQL-dialect-first and does not know PostgreSQL's
-     * dollar quoting, so it reports every ";" inside a "$$ ... $$" body as a
-     * statement delimiter and shreds a perfectly ordinary plpgsql DO block
-     * into fragments. Delimiters that fall inside a dollar-quoted region are
-     * therefore skipped: in PostgreSQL that region is a string literal, and a
-     * semicolon inside a literal has never ended a statement.
+     * dollar quoting: it would report every ";" inside a "$$ ... $$" body as
+     * a delimiter, and a quote or a comment opener in such a body would hide
+     * the delimiters that follow it. The tokens therefore hold each
+     * dollar-quoted region as one string literal (see readTokens()), which is
+     * what PostgreSQL reads there.
      *
      * Text the lexer cannot read (see unreadableTextViolation()) is never
      * split: reading it as no statement at all would be fail-open.
@@ -1025,23 +1082,12 @@ class SqlInspector
             throw new InvalidArgumentException($unreadable);
         }
 
-        $quoted = $this->dollarQuotedRanges($sql);
-
         $segments = [];
         $start = 0;
 
-        foreach ($tokens as $token) {
-            if ($token->type === TokenType::Delimiter && $token->token !== '' && $token->position !== null) {
-                // The dollar-quoted ranges and substr() count bytes.
-                $offset = $this->tokenByteOffset($sql, $token->position);
-
-                if ($this->isWithinRange($offset, $quoted)) {
-                    continue;
-                }
-
-                $segments[] = substr($sql, $start, $offset - $start);
-                $start = $offset + strlen($token->token);
-            }
+        foreach ($this->delimiterOffsets($sql, $tokens) as [$offset, $length]) {
+            $segments[] = substr($sql, $start, $offset - $start);
+            $start = $offset + $length;
         }
 
         $segments[] = substr($sql, $start);
@@ -1062,6 +1108,74 @@ class SqlInspector
     }
 
     /**
+     * Where the delimiters among $tokens sit in $sql, as [byte offset, byte
+     * length], in order.
+     *
+     * @param  array<int, Token>  $tokens  the guard's tokens for $sql
+     * @return list<array{0: int, 1: int}>
+     */
+    private function delimiterOffsets(string $sql, array $tokens): array
+    {
+        $offsets = [];
+
+        foreach ($tokens as $token) {
+            if ($token->type === TokenType::Delimiter && $token->token !== '' && $token->position !== null) {
+                // The token positions count characters, substr() counts bytes.
+                $offsets[] = [$this->tokenByteOffset($sql, $token->position), strlen($token->token)];
+            }
+        }
+
+        return $offsets;
+    }
+
+    /**
+     * Refuse, on PostgreSQL and on an unknown driver, SQL that would not be
+     * cut into statements where PostgreSQL cuts it: the delimiters have to be
+     * exactly the ";" signs PostgreSQL reads outside comments, strings,
+     * quoted identifiers and dollar quotes. The lexer's MySQL habits (a
+     * backtick quoting a name, "@;" read as a variable, the DELIMITER
+     * command) would otherwise let one statement pass for part of another.
+     *
+     * Two readings have to agree with the server: the guard's own tokens, and
+     * those of splitStatements() without a driver, which is how the executor
+     * splits an approved request again.
+     *
+     * @param  array<int, Token>  $tokens  the guard's tokens for $sql
+     */
+    private function statementBoundaryViolation(string $sql, ?DbDriver $driver, array $tokens): ?string
+    {
+        if ($driver !== null && $driver !== DbDriver::Pgsql) {
+            return null;
+        }
+
+        $postgres = $this->postgresLexicalRanges($sql);
+
+        if ($postgres === null) {
+            return 'A block comment that is never closed is not allowed.';
+        }
+
+        $opaque = array_merge($postgres['comments'], $postgres['quoted'], array_map(
+            fn (array $string): array => [$string[0], $string[1]],
+            $postgres['strings'],
+        ));
+        usort($opaque, fn (array $a, array $b): int => $a[0] <=> $b[0]);
+
+        $server = [];
+
+        foreach ($this->bytePositions($sql, ';') as $position) {
+            if (! $this->isWithinSortedRanges($position, $opaque)) {
+                $server[] = [$position, 1];
+            }
+        }
+
+        $driverless = $this->assembleTokens($sql, $this->dollarQuotedLiterals($sql));
+
+        return $server === $this->delimiterOffsets($sql, $tokens) && $server === $this->delimiterOffsets($sql, $driverless)
+            ? null
+            : self::STATEMENT_BOUNDARY_VIOLATION;
+    }
+
+    /**
      * Comment-free, whitespace-collapsed, literal-blanked view of a statement,
      * used for every textual guard check. String literals become '?' so their
      * contents can never satisfy (or dodge) a pattern, and dollar-quoted
@@ -1074,7 +1188,7 @@ class SqlInspector
      */
     private function normalize(string $sql, bool $maskDollarQuoted = true): string
     {
-        $tokens = $this->lexTokens($maskDollarQuoted ? $this->maskDollarQuoted($sql) : $sql);
+        $tokens = $maskDollarQuoted ? $this->lexTokens($this->maskDollarQuoted($sql)) : $this->rawTokens($sql);
         $normalized = '';
 
         foreach ($tokens as $token) {
@@ -1839,6 +1953,12 @@ class SqlInspector
      */
     private array $lexedTokens = [];
 
+    /** @var array<string, list<Token>> lexTokens() of the same call, keyed by the text */
+    private array $guardTokens = [];
+
+    /** The driver of the current inspection; readTokens() reads its dialect. */
+    private ?DbDriver $readingDriver = null;
+
     private int $inspectDepth = 0;
 
     /**
@@ -2213,8 +2333,12 @@ class SqlInspector
             $token->type === TokenType::Number
                 && ($token->flags & (Token::FLAG_NUMBER_HEX | Token::FLAG_NUMBER_BINARY)) === 0
                 && (is_int($token->value) || is_float($token->value)) => ['number', $token->value],
+            // A dollar-quoted constant compares as the '...' literal with
+            // the same value.
             $token->type === TokenType::String
-                && ($token->flags & Token::FLAG_STRING_SINGLE_QUOTES) !== 0 => ['string', (string) $token->token],
+                && ($token->flags & Token::FLAG_STRING_SINGLE_QUOTES) !== 0 => ['string', str_starts_with((string) $token->token, '$')
+                    ? "'".str_replace("'", "''", (string) $token->value)."'"
+                    : (string) $token->token],
             $token->type === TokenType::Bool => $operand && $driver === DbDriver::Sqlsrv
                 ? null
                 : ['bool', (bool) $token->value],
@@ -3662,10 +3786,8 @@ class SqlInspector
     ): array {
         $label = "Statement {$position}";
 
-        // The token positions are offsets into the dollar-quote-masked text,
-        // which is shorter than $sql once a $tag$...$tag$ string is masked;
-        // no dialect that runs SET STATEMENT reads dollar quotes, so such a
-        // statement is refused rather than cut at a shifted offset.
+        // No dialect that runs SET STATEMENT reads dollar quotes, so such a
+        // statement is refused rather than read with PostgreSQL's quoting.
         if ($this->maskDollarQuoted($sql) !== $sql) {
             $violations[] = "{$label}: SET STATEMENT with a dollar-quoted string is not allowed.";
 
@@ -3873,7 +3995,7 @@ class SqlInspector
         }
 
         if ($this->isWordAt($tokens, $index, 'AS') && isset($tokens[$index + 1])) {
-            $statement = trim(mb_substr($this->maskDollarQuoted($sql), (int) $tokens[$index + 1]->position));
+            $statement = trim(mb_substr($sql, (int) $tokens[$index + 1]->position));
 
             return $this->analyzeNestedStatement($statement, $position, $driver, $depth)[1];
         }
@@ -3989,7 +4111,6 @@ class SqlInspector
     private function commonTableExpressionViolations(string $sql, array $tokens, int $withIndex, int $position, ?DbDriver $driver, int $depth): array
     {
         $unreadable = ["Statement {$position}: a WITH clause QueryProxy cannot read is not allowed."];
-        $masked = $this->maskDollarQuoted($sql);
         $violations = [];
         $index = $withIndex + 1;
 
@@ -4019,7 +4140,7 @@ class SqlInspector
 
                 [$open, $close] = $body;
                 $bodySql = trim(mb_substr(
-                    $masked,
+                    $sql,
                     (int) $tokens[$open]->position + 1,
                     (int) $tokens[$close]->position - (int) $tokens[$open]->position - 1,
                 ));
@@ -4057,7 +4178,7 @@ class SqlInspector
             return $unreadable;
         }
 
-        $mainSql = trim(mb_substr($masked, (int) $tokens[$index]->position));
+        $mainSql = trim(mb_substr($sql, (int) $tokens[$index]->position));
 
         if ($this->needsNestedInspection($mainSql)) {
             array_push($violations, ...$this->analyzeNestedStatement($mainSql, $position, $driver, $depth)[1]);
@@ -4895,6 +5016,20 @@ class SqlInspector
             return ["set_config('{$name}') is not allowed through QueryProxy: ".$this->dangerousVariableReason($name)];
         }
 
+        if (in_array($name, self::TEXT_READING_VARIABLES['pg'], true)) {
+            $value = $tokens[$argumentIndex + 2] ?? null;
+            $after = $tokens[$argumentIndex + 3] ?? null;
+
+            if ($value === null
+                || $value->type !== TokenType::String
+                || ($value->flags & Token::FLAG_STRING_SINGLE_QUOTES) === 0
+                || $after === null
+                || ! ($this->isOperator($after, ',') || $this->isOperator($after, ')'))
+                || ! $this->keepsGuardReading($name, (string) $this->settingValueName($value), DbDriver::Pgsql)) {
+                return ["set_config('{$name}') ".$this->textReadingRefusal($name)];
+            }
+        }
+
         return [];
     }
 
@@ -5077,7 +5212,7 @@ class SqlInspector
             // No top-level LIMIT: inject the default, before a FOR UPDATE/SHARE
             // locking clause when one exists.
             if ($forIndex !== null && $tokens[$forIndex]->position !== null) {
-                $pos = $tokens[$forIndex]->position;
+                $pos = $this->tokenByteOffset($sql, $tokens[$forIndex]->position);
 
                 return [rtrim(substr($sql, 0, $pos))."\nLIMIT {$defaultLimit}\n".substr($sql, $pos), true, false, []];
             }
@@ -5143,9 +5278,8 @@ class SqlInspector
             return [$sql, false, false, []];
         }
 
-        $prepared = substr($sql, 0, $rowCountToken->position)
-            .$hardLimit
-            .substr($sql, $rowCountToken->position + strlen($rowCountToken->token));
+        $offset = $this->tokenByteOffset($sql, $rowCountToken->position);
+        $prepared = substr($sql, 0, $offset).$hardLimit.substr($sql, $offset + strlen($rowCountToken->token));
 
         return [$prepared, false, true, []];
     }
@@ -5229,9 +5363,8 @@ class SqlInspector
             return [$sql, false, false, []];
         }
 
-        $prepared = substr($sql, 0, $countToken->position)
-            .$hardLimit
-            .substr($sql, $countToken->position + strlen($countToken->token));
+        $offset = $this->tokenByteOffset($sql, $countToken->position);
+        $prepared = substr($sql, 0, $offset).$hardLimit.substr($sql, $offset + strlen($countToken->token));
 
         return [$prepared, false, true, []];
     }
@@ -5265,7 +5398,7 @@ class SqlInspector
             return [$sql, false, false, []];
         }
 
-        $offset = $position + strlen((string) $tokens[$anchor]->token);
+        $offset = $this->tokenByteOffset($sql, $position) + strlen((string) $tokens[$anchor]->token);
         $prepared = substr($sql, 0, $offset)." TOP ({$defaultLimit})".substr($sql, $offset);
 
         return [$prepared, true, false, []];
@@ -6737,6 +6870,21 @@ class SqlInspector
                 continue;
             }
 
+            // These are the settings judged by their value.
+            $reading = strtolower($setting);
+
+            if (in_array($reading, self::TEXT_READING_VARIABLES['pg'], true)) {
+                $written = preg_match('/^\s*(?:\'([^\']*)\'|"([^"]*)"|([A-Za-z0-9_]+))/', substr($after, strlen($parts[0])), $value) === 1
+                    ? implode('', array_slice($value, 1))
+                    : '';
+
+                if (! $this->keepsGuardReading($reading, $written, DbDriver::Pgsql)) {
+                    $violations[] = "SET {$reading} ".$this->textReadingRefusal($reading);
+                }
+
+                continue;
+            }
+
             $violations = array_merge($violations, $this->serverVariableViolations(
                 $this->significantTokens("SET {$setting} = DEFAULT"),
                 DbDriver::Pgsql,
@@ -6997,7 +7145,8 @@ class SqlInspector
             if ($keepNameStrings && $quote === "'" && $closed) {
                 $value = $this->decodePostgresString($inner, $kind);
 
-                if (preg_match('/^[A-Za-z0-9_.]+$/', $value) === 1) {
+                // "utf-8" is kept too, for the client encoding rules.
+                if (preg_match('/^(?:[A-Za-z0-9_.]+|[Uu][Tt][Ff]-8)$/', $value) === 1) {
                     // E and U& go too, so the lexer meets a plain literal;
                     // a decoded value is never longer than its spelling.
                     $prefix = $this->stringPrefixLength($kind);
@@ -7278,8 +7427,10 @@ class SqlInspector
 
         $violations = [];
         $dangerous = $this->dangerousVariables();
+        $assignments = $this->splitAssignments($tokens, $index);
+        array_push($violations, ...$this->textReadingViolations($assignments, $driver));
 
-        foreach ($this->splitAssignments($tokens, $index) as $assignment) {
+        foreach ($assignments as $assignment) {
             [$scope, $name] = $this->variableReference($assignment, $statementScope);
 
             if ($name === '') {
@@ -7311,6 +7462,164 @@ class SqlInspector
         }
 
         return $violations;
+    }
+
+    /**
+     * A SET that changes how the server reads the SQL has to write out a value
+     * that keeps the guard's reading: UTF-8 for the client encoding (under
+     * SJIS, say, the server ends a string where the guard does not) and on for
+     * standard_conforming_strings. A value the guard cannot read (DEFAULT, a
+     * variable, an expression, a prefixed or continued literal) is refused.
+     * PostgreSQL, MySQL, MariaDB and an unknown driver.
+     *
+     * PostgreSQL writes one setting per SET, so what follows a comma there is
+     * part of the value ("SET search_path = app, names"); MySQL and MariaDB
+     * take a list of assignments, NAMES and CHARACTER SET among them.
+     *
+     * @param  list<list<Token>>  $assignments  see splitAssignments()
+     * @return list<string>
+     */
+    private function textReadingViolations(array $assignments, ?DbDriver $driver): array
+    {
+        if ($driver === DbDriver::Sqlsrv || $driver === DbDriver::Sqlite) {
+            return [];
+        }
+
+        $variables = match ($driver) {
+            DbDriver::Pgsql => self::TEXT_READING_VARIABLES['pg'],
+            DbDriver::Mysql, DbDriver::Mariadb => self::TEXT_READING_VARIABLES['mysql'],
+            default => array_merge(...array_values(self::TEXT_READING_VARIABLES)),
+        };
+        $violations = [];
+
+        foreach ($assignments as $number => $assignment) {
+            if ($number > 0 && $driver === DbDriver::Pgsql) {
+                break;
+            }
+
+            while (isset($assignment[0], $assignment[1])
+                && $assignment[0]->type === TokenType::Keyword
+                && in_array(strtoupper($assignment[0]->token), [...self::PERSISTENT_SCOPES, 'SESSION', 'LOCAL'], true)) {
+                array_shift($assignment);
+            }
+
+            $words = isset($assignment[0]) && $assignment[0]->type === TokenType::Keyword ? $this->tokenWords($assignment[0]) : [];
+            $valueStart = match (true) {
+                $words === ['NAMES'], $words === ['CHARSET'], $words === ['CHARACTER', 'SET'] => 1,
+                $words === ['CHARACTER'] && isset($assignment[1]) && $this->firstWord($assignment[1]) === 'SET' => 2,
+                default => null,
+            };
+
+            if ($valueStart !== null) {
+                $written = 'SET '.implode(' ', $words === ['CHARACTER'] ? ['CHARACTER', 'SET'] : $words);
+                $name = null;
+
+                // A bare word after a comma is a list value on a server
+                // that reads one setting per SET.
+                if ($number > 0 && ! isset($assignment[$valueStart])) {
+                    continue;
+                }
+            } else {
+                [, $name] = $this->variableReference($assignment, null);
+
+                if ($name === null || ! in_array($name, $variables, true)) {
+                    continue;
+                }
+
+                $written = "SET {$name}";
+            }
+
+            // Past the "=", ":=" or TO of the assignment, if it has one.
+            $assigned = false;
+
+            foreach ($assignment as $index => $token) {
+                if (in_array($token->token, ['=', ':='], true) || ($token->type === TokenType::Keyword && strtoupper($token->token) === 'TO')) {
+                    $valueStart = $index + 1;
+                    $assigned = true;
+
+                    break;
+                }
+            }
+
+            if ($name !== null && ! $assigned) {
+                if ($number > 0) {
+                    continue;
+                }
+
+                $valueStart = count($assignment);
+            }
+
+            $value = array_slice($assignment, (int) $valueStart);
+
+            // "NAMES utf8mb4 COLLATE utf8mb4_unicode_ci": the server refuses
+            // a collation of another character set.
+            if (count($value) === 3 && strtoupper($value[1]->token) === 'COLLATE') {
+                $value = [$value[0]];
+            }
+
+            $spelled = count($value) === 1 ? $this->settingValueName($value[0]) : null;
+
+            if ($spelled === null || ! $this->keepsGuardReading($name, $spelled, $driver)) {
+                $violations[] = "{$written} ".$this->textReadingRefusal($name);
+            }
+        }
+
+        return $violations;
+    }
+
+    /**
+     * Whether $value, written out for the setting $name (null for NAMES and
+     * CHARACTER SET), leaves the server reading the SQL as the guard does.
+     */
+    private function keepsGuardReading(?string $name, string $value, ?DbDriver $driver): bool
+    {
+        return match ($name) {
+            'standard_conforming_strings' => in_array(strtolower($value), self::ENABLED_SETTING_VALUES, true),
+            'collation_connection' => preg_match('/^utf8(mb[34])?_/i', $value) === 1,
+            default => $this->isUtf8EncodingName($value, $driver),
+        };
+    }
+
+    private function textReadingRefusal(?string $name): string
+    {
+        return $name === 'standard_conforming_strings' ? self::STANDARD_STRINGS_MESSAGE : self::CLIENT_ENCODING_MESSAGE;
+    }
+
+    /**
+     * What a setting's value spells: a bare word or number, or a quoted one
+     * holding no quote or backslash. Null for anything else.
+     */
+    private function settingValueName(Token $token): ?string
+    {
+        if (in_array($token->type, [TokenType::None, TokenType::Keyword, TokenType::Bool, TokenType::Number], true)) {
+            return $token->token;
+        }
+
+        $raw = (string) $token->token;
+
+        if ($token->type === TokenType::String && str_starts_with($raw, '$')) {
+            return (string) $token->value;
+        }
+
+        $quoted = $token->type === TokenType::String || ($token->type === TokenType::Symbol && str_starts_with($raw, '`'));
+
+        return $quoted && preg_match('/^([\'"`])([^\'"`\\\\]*)\1$/', $raw, $match) === 1 ? $match[2] : null;
+    }
+
+    /**
+     * PostgreSQL ignores case and punctuation in an encoding name and takes
+     * "unicode" for UTF8; MySQL and MariaDB have utf8mb4 and utf8 (utf8mb3).
+     */
+    private function isUtf8EncodingName(string $name, ?DbDriver $driver): bool
+    {
+        $postgres = in_array(strtolower((string) preg_replace('/[^A-Za-z0-9]/', '', $name)), ['utf8', 'unicode'], true);
+        $mysql = in_array(strtolower($name), ['utf8', 'utf8mb3', 'utf8mb4'], true);
+
+        return match ($driver) {
+            DbDriver::Pgsql => $postgres,
+            DbDriver::Mysql, DbDriver::Mariadb => $mysql,
+            default => $postgres || $mysql,
+        };
     }
 
     /**
@@ -7704,6 +8013,8 @@ class SqlInspector
         return match ($name) {
             'role' => [self::RESET_ROLE_MESSAGE],
             'session_authorization' => [self::SESSION_AUTHORIZATION_MESSAGE],
+            'client_encoding', 'names' => ["RESET {$name} ".self::CLIENT_ENCODING_RESET_MESSAGE],
+            'standard_conforming_strings' => ["RESET {$name} ".self::STANDARD_STRINGS_RESET_MESSAGE],
             default => [],
         };
     }
@@ -8031,8 +8342,8 @@ class SqlInspector
     }
 
     /**
-     * Comment- and whitespace-free tokens of a statement whose dollar-quoted
-     * bodies have been masked to a plain string literal.
+     * Comment- and whitespace-free tokens of a statement, a dollar-quoted
+     * string being one string literal (see readTokens()).
      *
      * @return list<Token>
      */
@@ -8040,7 +8351,7 @@ class SqlInspector
     {
         $tokens = [];
 
-        foreach ($this->lexTokens($this->maskDollarQuoted($sql)) as $token) {
+        foreach ($this->lexTokens($sql) as $token) {
             if (in_array($token->type, [TokenType::Comment, TokenType::Whitespace, TokenType::Delimiter], true)) {
                 continue;
             }
@@ -8327,6 +8638,10 @@ class SqlInspector
             return [$sql, $unterminated];
         }
 
+        if ($postgres['gluedQuote']) {
+            return [$sql, self::GLUED_DOLLAR_QUOTE_VIOLATION];
+        }
+
         $masked = $sql;
 
         foreach ($postgres['quoted'] as [$start, $end]) {
@@ -8451,7 +8766,8 @@ class SqlInspector
 
         $offsets = [];
 
-        foreach ($this->tokensWithByteOffsets($sql) as [$token, $offset]) {
+        // Read as written: to MariaDB "$$" is a name, not a quote.
+        foreach ($this->tokensWithByteOffsets($sql, $this->rawTokens($sql)) as [$token, $offset]) {
             if ($token->type === TokenType::Comment && str_starts_with((string) $token->token, '/*M!')) {
                 $offsets[] = $offset;
             }
@@ -9198,10 +9514,15 @@ class SqlInspector
      * a backslash in it: "escape" for an E'...' string, "unicode" for a U&
      * string or identifier, "plain" for the rest.
      *
+     * "gluedQuote" is true when a dollar tag follows a number, a positional
+     * parameter or a dollar-quoted string without a space: PostgreSQL opens a
+     * string there, while the "$" after any other identifier character
+     * belongs to the name. The ranges do not hold such a string.
+     *
      * With $openCommentRunsToEnd a block comment that is never closed is
      * reported as running to the end of the text instead of yielding null.
      *
-     * @return array{comments: list<array{0: int, 1: int}>, quoted: list<array{0: int, 1: int}>, strings: list<array{0: int, 1: int, 2: string}>}|null
+     * @return array{comments: list<array{0: int, 1: int}>, quoted: list<array{0: int, 1: int}>, strings: list<array{0: int, 1: int, 2: string}>, gluedQuote: bool}|null
      */
     private function postgresLexicalRanges(string $sql, bool $openCommentRunsToEnd = false): ?array
     {
@@ -9210,6 +9531,10 @@ class SqlInspector
         $strings = [];
         $length = strlen($sql);
         $offset = 0;
+        // Where the identifier or number that runs up to $offset starts.
+        $wordStart = null;
+        $quoteEnd = null;
+        $gluedQuote = false;
 
         while ($offset < $length) {
             $char = $sql[$offset];
@@ -9220,6 +9545,7 @@ class SqlInspector
                 $end = $offset + strcspn($sql, "\r\n", $offset);
                 $comments[] = [$offset, $end];
                 $offset = $end;
+                $wordStart = null;
 
                 continue;
             }
@@ -9248,6 +9574,7 @@ class SqlInspector
 
                 $comments[] = [$offset, min($cursor, $length)];
                 $offset = $cursor;
+                $wordStart = null;
 
                 continue;
             }
@@ -9262,29 +9589,44 @@ class SqlInspector
                 $end = $this->skipPostgresQuoted($sql, $offset, $escapes);
                 $strings[] = [$offset, $end, $escapes ? 'escape' : ($unicode ? 'unicode' : 'plain')];
                 $offset = $end;
+                $wordStart = null;
 
                 continue;
             }
 
             if ($char === '$'
-                && ! $this->isPostgresIdentifierCharacter($previous)
                 && preg_match('/\$(?:[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)?\$/A', $sql, $matches, 0, $offset)) {
-                $tag = $matches[0];
-                $close = strpos($sql, $tag, $offset + strlen($tag));
+                if (! $this->isPostgresIdentifierCharacter($previous)) {
+                    $tag = $matches[0];
+                    $close = strpos($sql, $tag, $offset + strlen($tag));
 
-                // An unterminated dollar quote is a syntax error in
-                // PostgreSQL; the rest of the statement is its body.
-                $end = $close === false ? $length : $close + strlen($tag);
-                $quoted[] = [$offset, $end];
-                $offset = $end;
+                    // An unterminated dollar quote is a syntax error in
+                    // PostgreSQL; the rest of the statement is its body.
+                    $end = $close === false ? $length : $close + strlen($tag);
+                    $quoted[] = [$offset, $end];
+                    $offset = $end;
+                    $quoteEnd = $end;
+                    $wordStart = null;
 
-                continue;
+                    continue;
+                }
+
+                if ($offset === $quoteEnd
+                    || ($wordStart !== null && ($sql[$wordStart] === '$' || ctype_digit($sql[$wordStart])))) {
+                    $gluedQuote = true;
+                }
+            }
+
+            if ($this->isPostgresIdentifierCharacter($char)) {
+                $wordStart ??= $offset;
+            } else {
+                $wordStart = null;
             }
 
             $offset++;
         }
 
-        return ['comments' => $comments, 'quoted' => $quoted, 'strings' => $strings];
+        return ['comments' => $comments, 'quoted' => $quoted, 'strings' => $strings, 'gluedQuote' => $gluedQuote];
     }
 
     /**
@@ -9378,19 +9720,232 @@ class SqlInspector
     }
 
     /**
-     * The lexer's tokens for $sql. Within an inspect() call the same text is
-     * read by many checks, so its tokens are worked out once and shared; the
-     * lexer is a pure function of the text and no check modifies a token.
+     * The guard's tokens for $sql (see readTokens()). Within an inspect()
+     * call the same text is read by many checks, so its tokens are worked out
+     * once and shared; reading is a pure function of the text and no check
+     * modifies a token.
      *
      * @return list<Token>
      */
     private function lexTokens(string $sql): array
     {
         if ($this->inspectDepth === 0) {
+            return $this->readTokens($sql);
+        }
+
+        return $this->guardTokens[$sql] ??= $this->readTokens($sql);
+    }
+
+    /**
+     * The lexer's tokens for $sql as it is written, shared like lexTokens().
+     *
+     * @return list<Token>
+     */
+    private function rawTokens(string $sql): array
+    {
+        if ($this->inspectDepth === 0) {
             return $this->lex($sql);
         }
 
         return $this->lexedTokens[$sql] ??= $this->lex($sql);
+    }
+
+    /**
+     * The tokens of $sql as the server reads it where the lexer would not.
+     *
+     * Every dollar-quoted region is one string literal, its value the text
+     * between the tags: the lexer does not know dollar quoting, so a quote, a
+     * comment opener or a backslash inside such a region would make it read
+     * the code after the region as text, and a WHERE or a LIMIT inside one as
+     * a clause. The other drivers have no dollar quoting and SQL holding such
+     * a region is refused for them, see dollarQuoteDialectViolation().
+     *
+     * On PostgreSQL "@", "?" and ":" are operators too, see
+     * postgresSymbolOperators().
+     *
+     * @return list<Token>
+     */
+    private function readTokens(string $sql): array
+    {
+        $pieces = $this->dollarQuotedLiterals($sql);
+
+        if ($this->readingDriver === DbDriver::Pgsql) {
+            $pieces = array_merge($pieces, $this->postgresSymbolOperators($sql));
+            usort($pieces, fn (array $a, array $b): int => $a[0] <=> $b[0]);
+        }
+
+        return $this->assembleTokens($sql, $pieces);
+    }
+
+    /**
+     * The dollar-quoted regions of $sql as string tokens, each as [byte
+     * offset, token].
+     *
+     * @return list<array{0: int, 1: Token}>
+     */
+    private function dollarQuotedLiterals(string $sql): array
+    {
+        return array_map(function (array $range) use ($sql): array {
+            $region = substr($sql, $range[0], $range[1] - $range[0]);
+            $literal = new Token($region, TokenType::String, Token::FLAG_STRING_SINGLE_QUOTES);
+            $literal->value = $this->dollarQuotedInner($region);
+
+            return [$range[0], $literal];
+        }, $this->dollarQuotedRanges($sql));
+    }
+
+    /**
+     * The runs of "@", "?" and ":" the lexer would misread on PostgreSQL, as
+     * operator tokens, each as [byte offset, token]. The lexer takes such a
+     * sign for the start of a variable or a parameter and swallows what
+     * follows into one token: "'a'@@set_config(...)", "@set_config(...)" and
+     * "[1:set_config(...)]" call the function on PostgreSQL, and "@(" loses
+     * its parenthesis. Only a run with a call or a punctuation mark behind it
+     * is taken apart; "@@autocommit" stays the variable the SET rules read.
+     * "::" and ":=" the lexer reads as PostgreSQL does.
+     *
+     * A backtick is an operator sign as well. The lexer takes everything up
+     * to the next one for a quoted name, so unless the two enclose a plain
+     * name, which the rules keep reading as one, each stands for itself.
+     *
+     * @return list<array{0: int, 1: Token}>
+     */
+    private function postgresSymbolOperators(string $sql): array
+    {
+        if (strpbrk($sql, '@?:`') === false) {
+            return [];
+        }
+
+        $postgres = $this->postgresLexicalRanges($sql, openCommentRunsToEnd: true);
+        $opaque = array_merge($postgres['comments'], $postgres['quoted'], array_map(
+            fn (array $string): array => [$string[0], $string[1]],
+            $postgres['strings'],
+        ));
+        usort($opaque, fn (array $a, array $b): int => $a[0] <=> $b[0]);
+
+        $comments = array_column($postgres['comments'], 1, 0);
+        $operators = [];
+
+        preg_match_all('/[@?:]+|`(?:[A-Za-z0-9_$\x80-\xff]*+`)?/', $sql, $matches, PREG_OFFSET_CAPTURE);
+
+        foreach ($matches[0] as [$run, $offset]) {
+            $end = $offset + strlen($run);
+
+            if ($run === '::' || ($run === ':' && ($sql[$end] ?? '') === '=') || $this->isWithinSortedRanges($offset, $opaque)) {
+                continue;
+            }
+
+            if ($run === '`' || ($run[0] !== '`' && $this->callFollows($sql, $end, $comments))) {
+                $operators[] = [$offset, new Token($run, TokenType::Operator)];
+            }
+        }
+
+        return $operators;
+    }
+
+    /**
+     * Whether, past any further operator signs, a "(", ")", "," or the name of
+     * a function being called starts at $offset.
+     *
+     * @param  array<int, int>  $comments  end of each comment, keyed by its start
+     */
+    private function callFollows(string $sql, int $offset, array $comments): bool
+    {
+        $offset = $this->skipBlank($sql, $offset, $comments, '-+*/<>=~!@#%^&|`?:');
+
+        if (in_array($sql[$offset] ?? '', ['(', ')', ','], true)) {
+            return true;
+        }
+
+        if (! preg_match('/(?:(?:[Uu]&)?"(?:[^"]|"")*+"|[A-Za-z_\x80-\xff][A-Za-z0-9_$\x80-\xff]*+)/A', $sql, $name, 0, $offset)) {
+            return false;
+        }
+
+        return ($sql[$this->skipBlank($sql, $offset + strlen($name[0]), $comments)] ?? '') === '(';
+    }
+
+    /**
+     * The first byte at or after $offset that is not whitespace, part of a
+     * comment or one of $signs.
+     *
+     * @param  array<int, int>  $comments  end of each comment, keyed by its start
+     */
+    private function skipBlank(string $sql, int $offset, array $comments, string $signs = ''): int
+    {
+        $length = strlen($sql);
+
+        while ($offset < $length) {
+            if (isset($comments[$offset])) {
+                $offset = $comments[$offset];
+            } elseif (str_contains(" \t\r\n\f\x0B".$signs, $sql[$offset])) {
+                $offset++;
+            } else {
+                break;
+            }
+        }
+
+        return $offset;
+    }
+
+    /**
+     * The tokens of $sql with each of $pieces standing for its own bytes. The
+     * text between two pieces is lexed on its own, so nothing inside a piece
+     * can reach it; the token texts still add up to $sql and the positions
+     * still count its characters.
+     *
+     * @param  list<array{0: int, 1: Token}>  $pieces  [byte offset, token], in order
+     * @return list<Token>
+     */
+    private function assembleTokens(string $sql, array $pieces): array
+    {
+        if ($pieces === []) {
+            return $this->rawTokens($sql);
+        }
+
+        $tokens = [];
+        $cursor = 0;
+        $position = 0;
+
+        foreach ($pieces as [$start, $piece]) {
+            if ($start > $cursor) {
+                $before = substr($sql, $cursor, $start - $cursor);
+
+                foreach ($this->rawTokens($before) as $token) {
+                    // Without the closing delimiter the lexer appends.
+                    if ($token->type !== TokenType::Delimiter || $token->token !== '') {
+                        $tokens[] = $this->shiftedToken($token, $position);
+                    }
+                }
+
+                $position += mb_strlen($before, 'UTF-8');
+            }
+
+            $piece->position = $position;
+            $tokens[] = $piece;
+            $position += mb_strlen($piece->token, 'UTF-8');
+            $cursor = $start + strlen($piece->token);
+        }
+
+        foreach ($this->rawTokens(substr($sql, $cursor)) as $token) {
+            $tokens[] = $this->shiftedToken($token, $position);
+        }
+
+        return $tokens;
+    }
+
+    /**
+     * $token as it sits $characters further into a longer text.
+     */
+    private function shiftedToken(Token $token, int $characters): Token
+    {
+        if ($characters === 0 || $token->position === null) {
+            return $token;
+        }
+
+        $shifted = clone $token;
+        $shifted->position = $token->position + $characters;
+
+        return $shifted;
     }
 
     /**
