@@ -7,9 +7,11 @@ use App\Models\Connection;
 use App\Models\MaskingRule;
 use App\Models\QueryRequest;
 use App\Models\Team;
+use App\Models\User;
 use App\Notifications\QueryRequestFinished;
 use App\Services\Connections\DynamicConnectionFactory;
 use App\Services\Execution\QueryExecutor;
+use App\Services\Requests\RequestSubmissionService;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Database\SQLiteConnection;
 use Illuminate\Support\Facades\DB;
@@ -221,7 +223,7 @@ function fakeMysqlSession(QueryRequest $request, string $dbFile, DbDriver $drive
 {
     $request->connection->forceFill(['driver' => $driver])->save();
 
-    DB::extend('fake_mysql_session', function (array $config) use ($sqlMode, $defaultDatabase) {
+    DB::extend('fake_mysql_session', function (array $config, string $name) use ($sqlMode, $defaultDatabase) {
         // MySQL's unbuffered-fetch attribute does not exist on SQLite; accept it.
         $pdo = new class('sqlite:'.$config['database']) extends PDO
         {
@@ -231,7 +233,8 @@ function fakeMysqlSession(QueryRequest $request, string $dbFile, DbDriver $drive
             }
         };
 
-        return new class($pdo, $config['database'], '', $config, $sqlMode, $defaultDatabase) extends SQLiteConnection
+        // Named, so that DB::listen can tell the target's statements apart.
+        return new class($pdo, $config['database'], '', $config + ['name' => $name], $sqlMode, $defaultDatabase) extends SQLiteConnection
         {
             public function __construct($pdo, $database, $tablePrefix, $config, private string|Throwable $sqlMode, private array|Throwable $defaultDatabase)
             {
@@ -480,11 +483,13 @@ test('drivers other than MySQL / MariaDB are not asked for a default database', 
 
 test('a segment that holds only an executable comment never reaches the server', function (string $sql) {
     [$request, $dbFile] = executionSetup($sql, ['type' => 'write']);
+    // Executable comments are MySQL / MariaDB syntax; the guard refuses some of them for a SQLite target.
+    fakeMysqlSession($request, $dbFile, DbDriver::Mysql, 'STRICT_TRANS_TABLES');
 
     $sent = [];
     DB::listen(function ($query) use (&$sent) {
-        // Only what reaches the target server counts, not the app's own queries.
-        if (str_starts_with($query->connectionName, 'queryproxy_target_')) {
+        // Only what reaches the target server counts, not the app's own queries or the session limits.
+        if (str_starts_with($query->connectionName, 'queryproxy_target_') && ! str_starts_with($query->sql, 'SET ')) {
             $sent[] = $query->sql;
         }
     });
@@ -493,7 +498,7 @@ test('a segment that holds only an executable comment never reaches the server',
 
     $request->refresh();
 
-    expect($request->status)->toBe(QueryRequestStatus::Completed)
+    expect($request->status)->toBe(QueryRequestStatus::Completed, (string) $request->error_message)
         ->and($request->affected_rows)->toBe(2)
         ->and($sent)->toHaveCount(1)
         ->and($sent[0])->toStartWith('UPDATE customers');
@@ -506,3 +511,218 @@ test('a segment that holds only an executable comment never reaches the server',
     '/*M! */ before the statement' => ['/*M! DROP TABLE customers */; UPDATE customers SET active = 0 WHERE id > 1'],
     '/*! */ between a statement and an empty one' => ['UPDATE customers SET active = 0 WHERE id > 1; /*!40101 SET @x = 1 */; ;'],
 ]);
+
+/**
+ * A write request stored as approved although the current guard would not
+ * accept it: what a request submitted to an older release can look like.
+ */
+function staleApprovalSetup(string $sql, DbDriver $driver, array $overrides = []): array
+{
+    [$request, $dbFile] = executionSetup($sql, $overrides + ['type' => 'write']);
+    $request->connection->forceFill(['driver' => $driver])->save();
+
+    return [$request, $dbFile];
+}
+
+test('an approved write request the current guard refuses is not run', function (string $sql, DbDriver $driver, array $overrides, string $reason) {
+    [$request, $dbFile] = staleApprovalSetup($sql, $driver, $overrides);
+
+    // Nothing may reach the target: the connection is not even configured.
+    $this->partialMock(DynamicConnectionFactory::class, fn ($mock) => $mock->shouldNotReceive('configure', 'configureRead'));
+    $before = hash_file('sha256', $dbFile);
+
+    app(QueryExecutor::class)->execute($request);
+
+    $request->refresh();
+    $audit = AuditLog::where('query_request_id', $request->id)->where('action', 'request.execution_failed')->sole();
+
+    expect($request->status)->toBe(QueryRequestStatus::Failed)
+        ->and($request->error_message)->toContain('current SQL guard refuses')
+        ->and($request->error_message)->toContain($reason)
+        ->and($request->error_message)->toContain('Submit the request again')
+        ->and($request->error_message)->not->toContain('customers')
+        ->and($request->affected_rows)->toBeNull()
+        ->and($audit->metadata['error'])->toBe($request->error_message)
+        ->and($audit->metadata['refused_by'])->toBe('guard')
+        ->and(hash_file('sha256', $dbFile))->toBe($before);
+})->with([
+    'a DELETE without a WHERE clause' => [
+        'DELETE FROM customers', DbDriver::Sqlite, [], 'DELETE without a WHERE clause',
+    ],
+    'a privilege change' => [
+        'GRANT SELECT ON customers TO intern', DbDriver::Pgsql, [], 'GRANT',
+    ],
+    'a NUL byte' => [
+        "DELETE FROM customers\0 WHERE id = 1", DbDriver::Pgsql, [], 'NUL byte',
+    ],
+    // One statement to the old guard, which did not read dollar quotes: the
+    // second one sat inside what it took for a string.
+    'a statement that was hidden in a single write' => [
+        'UPDATE customers SET name = $a$\'$a$ WHERE id = 1; DELETE FROM customers WHERE id = 2; --\'',
+        DbDriver::Pgsql, [], 'Multiple statements must be wrapped',
+    ],
+    'a statement that was hidden inside a transaction' => [
+        'UPDATE customers SET name = $a$\'$a$ WHERE id = 1; DELETE FROM customers WHERE id = 2; --\'',
+        DbDriver::Pgsql, ['is_transaction' => true], 'approved was 1, but the SQL now reads as 2',
+    ],
+    'DDL approved as a data change' => [
+        'ALTER TABLE customers ADD COLUMN note TEXT', DbDriver::Sqlite, [], 'now reads as doing so (DDL)',
+    ],
+    'a data change approved as DDL' => [
+        'UPDATE customers SET active = 0 WHERE id = 1', DbDriver::Sqlite, ['is_ddl' => true], 'now reads as not doing so',
+    ],
+    'a read approved as a write' => [
+        'SELECT id FROM customers LIMIT 5', DbDriver::Sqlite, [], 'approved as a write request, but the SQL now reads as a read request',
+    ],
+    // Not a single statement, so it takes the write path although it is labelled a read.
+    'two statements labelled as one read' => [
+        'SELECT id FROM customers LIMIT 5; SELECT name FROM customers LIMIT 5', DbDriver::Sqlite, ['type' => 'read'], 'Multiple statements must be wrapped',
+    ],
+]);
+
+test('an accepted write request still runs as it was approved', function (string $sql, int $affected) {
+    $submitted = submittedRequest($sql);
+
+    app(QueryExecutor::class)->execute($submitted);
+
+    $submitted->refresh();
+
+    expect($submitted->status)->toBe(QueryRequestStatus::Completed, (string) $submitted->error_message)
+        ->and($submitted->affected_rows)->toBe($affected);
+})->with([
+    'a single statement' => ['UPDATE customers SET active = 0 WHERE id > 1', 2],
+    'a transaction of several statements' => [
+        "BEGIN; UPDATE customers SET active = 0 WHERE id = 1; INSERT INTO customers (name) VALUES ('a;b'); UPDATE customers SET active = 0 WHERE id > 2; COMMIT;", 4,
+    ],
+    'a transaction of one statement' => ['BEGIN; UPDATE customers SET active = 0 WHERE id = 1; COMMIT;', 1],
+    'a line comment before each ";"' => [
+        "BEGIN; UPDATE customers SET active = 0 WHERE id = 1 -- first\n; UPDATE customers SET active = 0 WHERE id = 2 -- second\n; COMMIT;", 2,
+    ],
+    'DDL' => ['BEGIN; ALTER TABLE customers ADD COLUMN note TEXT; UPDATE customers SET note = name WHERE id = 1; COMMIT;', 1],
+]);
+
+test('an approved read request the current guard refuses is not run', function (string $sql, DbDriver $driver, string $reason) {
+    [$request, $dbFile] = staleApprovalSetup($sql, $driver, ['type' => 'read']);
+
+    // Nothing may reach the target: neither identity is even configured.
+    $this->partialMock(DynamicConnectionFactory::class, fn ($mock) => $mock->shouldNotReceive('configure', 'configureRead'));
+    $before = hash_file('sha256', $dbFile);
+
+    app(QueryExecutor::class)->execute($request);
+
+    $request->refresh();
+    $audit = AuditLog::where('query_request_id', $request->id)->where('action', 'request.execution_failed')->sole();
+
+    expect($request->status)->toBe(QueryRequestStatus::Failed)
+        ->and($request->error_message)->toContain('current SQL guard refuses')
+        ->and($request->error_message)->toContain($reason)
+        ->and($request->error_message)->toContain('Submit the request again')
+        ->and($request->error_message)->not->toContain('customers')
+        ->and($request->result_path)->toBeNull()
+        ->and(Storage::disk('local')->allFiles())->toBe([])
+        ->and($audit->metadata['refused_by'])->toBe('guard')
+        ->and(hash_file('sha256', $dbFile))->toBe($before);
+})->with([
+    'a server-side file function' => ["SELECT pg_read_file('customers.conf')", DbDriver::Pgsql, 'pg_read_file()'],
+    'a function that controls other sessions' => ['SELECT pg_terminate_backend(1)', DbDriver::Pgsql, 'pg_terminate_backend()'],
+    'a NUL byte' => ["SELECT id FROM customers\0 WHERE id = 1", DbDriver::Pgsql, 'NUL byte'],
+    'code loading' => ["SELECT load_extension('customers')", DbDriver::Sqlite, 'load_extension()'],
+]);
+
+/**
+ * Submits $sql through the service as a developer of the target's team and
+ * queues it: a request with exactly the fields a real submission stores.
+ */
+function submittedRequest(string $sql): QueryRequest
+{
+    [$request, , $team] = executionSetup('SELECT 1');
+
+    $developer = User::factory()->create();
+    $team->users()->attach($developer, ['role' => 'developer']);
+    $request->connection->grantedUsers()->attach($developer);
+
+    $submitted = app(RequestSubmissionService::class)->submit($developer, $request->connection, $sql, null);
+    $submitted->update(['status' => QueryRequestStatus::Queued]);
+
+    return $submitted;
+}
+
+test('a read with the LIMIT the guard added or clamped still runs', function (string $sql, int $rows) {
+    $request = submittedRequest($sql);
+
+    expect($request->sql_prepared)->toContain('LIMIT');
+
+    app(QueryExecutor::class)->execute($request);
+
+    $request->refresh();
+
+    expect($request->status)->toBe(QueryRequestStatus::Completed, (string) $request->error_message)
+        ->and($request->result_row_count)->toBe($rows);
+})->with([
+    'no limit of its own' => ['SELECT id FROM customers', 3],
+    'its own limit' => ['SELECT id FROM customers LIMIT 2', 2],
+    'a limit above the ceiling' => ['SELECT id FROM customers LIMIT 999999', 3],
+    'an offset' => ['SELECT id FROM customers LIMIT 5 OFFSET 1', 2],
+    'ending in a line comment' => ['SELECT id FROM customers -- all of them', 3],
+    'a CTE and a set operator' => ['WITH c AS (SELECT id FROM customers) SELECT id FROM c UNION SELECT id FROM c', 3],
+    'inside a transaction' => ['BEGIN; SELECT id FROM customers; COMMIT;', 3],
+]);
+
+test('a row ceiling lowered after the submission truncates the read instead of refusing it', function () {
+    $request = submittedRequest('SELECT id FROM customers');
+    config()->set('queryproxy.select_hard_limit', 2);
+
+    app(QueryExecutor::class)->execute($request);
+
+    $request->refresh();
+
+    expect($request->status)->toBe(QueryRequestStatus::Completed, (string) $request->error_message)
+        ->and($request->result_row_count)->toBe(2)
+        ->and($request->result_truncated)->toBeTrue();
+});
+
+// The guard quotes the token a SQL Server batch stops making sense at. The
+// refusal is stored on the request and in the audit trail, both readable by
+// people who may not see the literals of the SQL.
+test('the refusal of a SQL Server batch quotes nothing out of the SQL', function (string $sql, string $reason) {
+    [$request] = staleApprovalSetup($sql, DbDriver::Sqlsrv);
+    $this->partialMock(DynamicConnectionFactory::class, fn ($mock) => $mock->shouldNotReceive('configure', 'configureRead'));
+
+    app(QueryExecutor::class)->execute($request);
+
+    $request->refresh();
+    $audit = AuditLog::where('query_request_id', $request->id)->where('action', 'request.execution_failed')->sole();
+
+    expect($request->status)->toBe(QueryRequestStatus::Failed)
+        ->and($request->error_message)->toContain($reason)
+        ->and($request->error_message)->toContain('where the statements of this SQL Server batch end')
+        ->and($request->error_message)->not->toContain('hidden')
+        ->and($audit->metadata['error'])->toBe($request->error_message);
+})->with([
+    'a literal where a statement is expected' => [
+        "BEGIN UPDATE customers SET active = 0 WHERE id = 1 END 'hidden-value'", 'expects a statement before ? and cannot tell',
+    ],
+    'a literal holding quotes and a line break' => [
+        "BEGIN UPDATE customers SET active = 0 WHERE id = 1 END 'hidden \"quoted\"\nhidden'", 'expects a statement before ? and cannot tell',
+    ],
+    'an unknown token' => [
+        "SELECT U&\"pg!005fterminate!005fbackend\" UESCAPE 'hidden-value'(123)", '? is not a statement QueryProxy knows',
+    ],
+    // The whole token goes, even when it spells the other message's wording.
+    'a literal that repeats the wording of the refusal' => [
+        "BEGIN UPDATE customers SET active = 0 WHERE id = 1 END 'hidden\" is not a statement QueryProxy knows hidden'",
+        'expects a statement before ? and cannot tell',
+    ],
+]);
+
+test('the quoted advice of the guard stays readable in a SQL Server refusal', function () {
+    [$request] = staleApprovalSetup('UPDATE customers SET active = 0 WHERE id = 1 --hidden', DbDriver::Sqlsrv);
+    $this->partialMock(DynamicConnectionFactory::class, fn ($mock) => $mock->shouldNotReceive('configure', 'configureRead'));
+
+    app(QueryExecutor::class)->execute($request);
+
+    expect($request->fresh()->error_message)
+        ->toContain('Reason: "--" not followed by a space is not allowed through QueryProxy')
+        ->toContain('Write "-- " for a comment.')
+        ->not->toContain('hidden');
+});

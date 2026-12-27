@@ -40,7 +40,7 @@ afterEach(function () {
 
 test('an ALTER TABLE request gives up on a table another session is using', function () {
     $lockTimeout = 2;
-    $request = $this->it->request($this->it->connection(), 'ALTER TABLE {items} ADD extra INT', 'write');
+    $request = $this->it->request($this->it->connection(), 'ALTER TABLE {items} ADD extra INT', 'write', ['is_ddl' => true]);
 
     // Reading inside an open transaction keeps the table's metadata lock until it ends.
     $holder = $this->it->session('holder');

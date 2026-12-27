@@ -409,7 +409,7 @@ test('Cancel: stopping a transactional write between statements rolls the whole 
     Notification::fake();
     $request = stopExecutorSetup(
         "UPDATE customers SET active = 0 WHERE id = 1; UPDATE customers SET name = 'changed' WHERE id = 2",
-        ['type' => 'write'],
+        ['type' => 'write', 'is_transaction' => true, 'statement_count' => 2],
     );
     $owner = $request->requester;
     $dbFile = $request->connection->database;
