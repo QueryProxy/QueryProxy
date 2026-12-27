@@ -4,6 +4,7 @@ namespace App\Services\Migrations;
 
 use App\Enums\MigrationStepStatus;
 use App\Models\MigrationStep;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 
@@ -28,18 +29,7 @@ class ConnectionMigrationSlot
     {
         $this->ensureRow($connectionId);
 
-        $taken = DB::table(self::TABLE)
-            ->where('connection_id', $connectionId)
-            ->where(function ($query) use ($stepId) {
-                $query->whereNull('step_id')
-                    ->orWhere('step_id', $stepId)
-                    ->orWhere(function ($stale) {
-                        $stale->where('lease_expires_at', '<', now())
-                            ->whereNotIn('step_id', MigrationStep::query()
-                                ->select('id')
-                                ->whereIn('status', [MigrationStepStatus::Running->value, MigrationStepStatus::Committing->value]));
-                    });
-            })
+        $taken = $this->takeableBy($connectionId, $stepId)
             ->update([
                 'step_id' => $stepId,
                 'acquired_at' => now(),
@@ -50,6 +40,29 @@ class ConnectionMigrationSlot
         // MySQL counts changed rows, not matched ones: taking a slot again within
         // the same second changes nothing. The row says whose it is.
         return $taken > 0 || $this->holder($connectionId) === $stepId;
+    }
+
+    /** Whether acquire() would refuse $stepId now: another step holds the connection's slot. Takes nothing. */
+    public function isTakenFrom(int $connectionId, int $stepId): bool
+    {
+        return $this->holder($connectionId) !== null && ! $this->takeableBy($connectionId, $stepId)->exists();
+    }
+
+    /** The connection's slot row, matched only while $stepId may take it. */
+    private function takeableBy(int $connectionId, int $stepId): Builder
+    {
+        return DB::table(self::TABLE)
+            ->where('connection_id', $connectionId)
+            ->where(function ($query) use ($stepId) {
+                $query->whereNull('step_id')
+                    ->orWhere('step_id', $stepId)
+                    ->orWhere(function ($stale) {
+                        $stale->where('lease_expires_at', '<', now())
+                            ->whereNotIn('step_id', MigrationStep::query()
+                                ->select('id')
+                                ->whereIn('status', [MigrationStepStatus::Running->value, MigrationStepStatus::Committing->value]));
+                    });
+            });
     }
 
     /** Push the lease of the slot $stepId holds; false when it no longer holds it. */

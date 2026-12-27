@@ -16,6 +16,10 @@ use App\Services\Migrations\MigrationExecutor;
 use App\Services\Migrations\MigrationLedger;
 use App\Services\Migrations\MigrationRunService;
 use App\Services\Sql\SqlInspector;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Queue;
+use PDOException;
 use Tests\Integration\IntegrationTarget;
 
 /**
@@ -153,6 +157,62 @@ final class MigrationItWorld
     public function rollback(): MigrationRun
     {
         return $this->drain($this->approveRollback());
+    }
+
+    /**
+     * Lose the job the approval put on the real `database` queue, before it
+     * claims its step:
+     *
+     *  - refused_claim: the job runs while the application database refuses the
+     *    claim, and ends in failed_jobs;
+     *  - killed_worker: a worker reserves the job and is never heard of again.
+     */
+    public function loseQueuedJob(string $how): void
+    {
+        if ($how === 'killed_worker') {
+            Queue::connection('migrations')->pop('migrations');
+
+            return;
+        }
+
+        $refusing = true;
+
+        DB::beforeExecuting(function (string $query) use (&$refusing): void {
+            if ($refusing && str_starts_with($query, 'update "migration_steps"') && str_contains($query, '"worker_id"')) {
+                throw new PDOException('The application database refused the claim.');
+            }
+        });
+
+        $this->workOnce();
+        $refusing = false;
+    }
+
+    /** The run has been approved for long enough that the reaper no longer leaves it to the worker. */
+    public function ageApproval(MigrationRun $run): void
+    {
+        MigrationRun::query()->whereKey($run->id)->update(['reviewed_at' => now()->subMinutes(5)]);
+    }
+
+    /** One job of the `migrations` queue, taken the way `queue:work` takes it. */
+    public function workOnce(): void
+    {
+        // The failed job store is named in the configuration; point it at this test's application database.
+        config(['queue.failed.database' => DB::getDefaultConnection()]);
+
+        Artisan::call('queue:work', ['connection' => 'migrations', '--queue' => 'migrations', '--once' => true]);
+    }
+
+    /** Work until no job waits; a reserved one is left to its (dead) worker. */
+    public function workQueue(): void
+    {
+        for ($i = 0; $i < 20 && $this->waitingJobs() > 0; $i++) {
+            $this->workOnce();
+        }
+    }
+
+    public function waitingJobs(): int
+    {
+        return DB::table('jobs')->where('queue', 'migrations')->whereNull('reserved_at')->count();
     }
 
     public function step(MigrationRun $run, int $sequence): MigrationStep

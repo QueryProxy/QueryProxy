@@ -20,6 +20,7 @@ use App\Services\Approvals\ApprovalNotifier;
 use App\Services\Execution\BackendCanceller;
 use App\Services\Migrations\Contracts\DispatchesMigrationSteps;
 use App\Services\Sql\SqlInspector;
+use Closure;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -69,10 +70,22 @@ use Throwable;
  * judged on): MigrationStateMachine::beginStatement() refuses a step whose lease
  * is out, so the worker cannot start another statement after the judgement.
  *
- * R4 re-dispatches the next step of a run that is `running` with no active step,
- * whose steps so far were all applied, after two minutes of silence. The claim
- * is conditional, so a copy of the job that turns up twice is harmless; it is
- * throttled so a backlog is not met with a new copy every minute.
+ * R4 re-dispatches the next step of a run that holds its target and has no active
+ * step, after two minutes of silence: a `running` run whose steps so far were all
+ * applied, or a `queued` run whose first job was lost before it claimed its step
+ * (the worker was killed, or the application database could not be written). The
+ * claim is conditional, so a copy of the job that turns up twice is harmless; it
+ * is throttled so a backlog is not met with a new copy every minute. A stop asked
+ * for is honoured by the job itself, so it gets one dispatch of its own that the
+ * throttle of an earlier one does not hold back. Nothing is handed out while
+ * another step holds the connection's migration slot: a job waiting for the slot
+ * puts itself back on the queue for as long as that takes, so every further copy
+ * would stay there with it. A job that really was lost is found once the slot
+ * is free.
+ *
+ * A target that accepts a connection and never answers cannot be bounded from
+ * inside this process, so `migrations:reap` puts a deadline on what it asks
+ * about each step, see underDeadline().
  *
  * Every completed pass leaves a heartbeat in the cache, so queryproxy:doctor
  * can tell a running reaper from a stopped one.
@@ -88,6 +101,9 @@ class MigrationReaper
     public const HEARTBEAT_STALE_AFTER = 180;
 
     private const REDISPATCH_THROTTLE_SECONDS = 600;
+
+    /** How long a connection is left alone after a pass was ended while asking its target. */
+    private const UNANSWERED_BACKOFF_SECONDS = 600;
 
     /** After terminating a PostgreSQL backend: how often, and how long between looks, to see it gone. */
     private const TERMINATE_LOOKS = 10;
@@ -110,12 +126,17 @@ class MigrationReaper
     ) {}
 
     /**
-     * One pass: settle the orphaned steps, then wake the stuck runs.
+     * One pass: wake the stuck runs, then settle the orphaned steps. In that
+     * order, because waking asks no target anything: a pass that is ended at a
+     * frozen one has done it already.
      *
+     * @param  int|null  $stepDeadline  seconds one step may wait for its target before the process is ended (underDeadline()); only for a process that runs nothing but the reaper
      * @return array{settled: int, deferred: int, redispatched: int}
      */
-    public function reap(): array
+    public function reap(?int $stepDeadline = null): array
     {
+        $redispatched = $this->redispatchStuckRuns();
+
         $settled = 0;
         $deferred = 0;
 
@@ -132,7 +153,7 @@ class MigrationReaper
 
         foreach ($candidates as $step) {
             try {
-                $result = $this->settleOrphan($step, force: false, source: 'reaper');
+                $result = $this->settleOrphan($step, force: false, source: 'reaper', deadline: $stepDeadline);
             } catch (Throwable $e) {
                 Log::error('The migration reaper failed on a step; it looks again next minute.', [
                     'step_id' => $step->id,
@@ -146,8 +167,6 @@ class MigrationReaper
             $settled += $result === self::SETTLED ? 1 : 0;
             $deferred += $result === self::DEFERRED ? 1 : 0;
         }
-
-        $redispatched = $this->redispatchStuckRuns();
 
         $this->beat();
 
@@ -208,7 +227,7 @@ class MigrationReaper
     |--------------------------------------------------------------------------
     */
 
-    private function settleOrphan(MigrationStep $step, bool $force, string $source): string
+    private function settleOrphan(MigrationStep $step, bool $force, string $source, ?int $deadline = null): string
     {
         $step = MigrationStep::query()->find($step->id);
 
@@ -220,22 +239,29 @@ class MigrationReaper
         $connection = $run->connection;
         $target = $run->target();
 
-        if (! $force && ! $this->isOrphaned($step, $connection)) {
-            return self::SKIPPED;
+        // Everything that asks the target; the outcome is written after it, outside the deadline.
+        $examined = $this->underDeadline($connection, $deadline, function () use ($step, $run, $connection, $force): string|array {
+            if (! $force && ! $this->isOrphaned($step, $connection)) {
+                return self::SKIPPED;
+            }
+
+            if (! $this->fence($step, $force)) {
+                // The worker wrote to the step after it was judged: it is alive.
+                return self::SKIPPED;
+            }
+
+            $mode = $this->txMode($step, $run, $connection);
+            $session = $this->stopSession($step, $connection, $mode);
+            $decision = $this->decide($step, $run, $connection, $mode);
+
+            return $decision === null ? self::DEFERRED : ['mode' => $mode, 'session' => $session, 'decision' => $decision];
+        });
+
+        if (is_string($examined)) {
+            return $examined;
         }
 
-        if (! $this->fence($step, $force)) {
-            // The worker wrote to the step after it was judged: it is alive.
-            return self::SKIPPED;
-        }
-
-        $mode = $this->txMode($step, $run, $connection);
-        $session = $this->stopSession($step, $connection, $mode);
-        $decision = $this->decide($step, $run, $connection, $mode);
-
-        if ($decision === null) {
-            return self::DEFERRED;
-        }
+        ['mode' => $mode, 'session' => $session, 'decision' => $decision] = $examined;
 
         $settled = $this->write($step, $run, $target, $connection, $decision, $session, $source, $mode);
 
@@ -252,6 +278,51 @@ class MigrationReaper
         });
 
         return self::SETTLED;
+    }
+
+    /**
+     * Run what asks the target about a step, under a deadline when the caller
+     * has a process of its own to lose (`migrations:reap`; never a queue worker,
+     * whose job timeout is the same alarm).
+     *
+     * A frozen server accepts the connection and answers nothing. pdo_pgsql
+     * waits for such an answer without limit, mysqlnd does so during the
+     * handshake, and no server side timeout runs on a server that is frozen.
+     * SIGALRM with its default action ends the wait: the kernel ends the
+     * process, blocked call and all. At most the fence has been written by
+     * then, so the next pass judges the step from the same records. The mark
+     * left in the cache keeps the following passes away from that connection
+     * for a while, so they get to everything else.
+     *
+     * @template T
+     *
+     * @param  Closure(): T  $examine
+     * @return T|string DEFERRED when the connection is marked
+     */
+    private function underDeadline(?Connection $connection, ?int $deadline, Closure $examine): mixed
+    {
+        if ($connection === null || $deadline === null || $deadline < 1 || ! function_exists('pcntl_alarm')) {
+            return $examine();
+        }
+
+        $mark = 'migration-reaper:asking:'.$connection->id;
+
+        // A cache that cannot be written costs the mark, never the settlement.
+        if (! rescue(fn () => Cache::add($mark, true, self::UNANSWERED_BACKOFF_SECONDS), true)) {
+            Log::warning('A migration target did not answer an earlier pass of the reaper in time, or another pass is asking it now; its steps wait.', ['connection_id' => $connection->id]);
+
+            return self::DEFERRED;
+        }
+
+        pcntl_signal(SIGALRM, SIG_DFL);
+        pcntl_alarm($deadline);
+
+        try {
+            return $examine();
+        } finally {
+            pcntl_alarm(0);
+            rescue(fn () => Cache::forget($mark));
+        }
     }
 
     /** R2 (lease out) or R1 (heartbeat silent and the recorded session gone from the target). */
@@ -652,7 +723,7 @@ class MigrationReaper
 
     /*
     |--------------------------------------------------------------------------
-    | R4: a run whose chain broke
+    | R4: a run that lost the job of its next step
     |--------------------------------------------------------------------------
     */
 
@@ -661,18 +732,34 @@ class MigrationReaper
     {
         $redispatched = 0;
 
-        $runs = MigrationRun::query()->where('status', MigrationRunStatus::Running->value)->get();
+        $runs = MigrationRun::query()
+            ->whereIn('status', [MigrationRunStatus::Queued->value, MigrationRunStatus::Running->value])
+            ->get();
 
         foreach ($runs as $run) {
             try {
                 $next = $this->stuckStep($run);
 
-                if ($next === null || ! Cache::add('migration-reaper:redispatch:'.$next->id, true, self::REDISPATCH_THROTTLE_SECONDS)) {
+                // A job waiting for the connection's slot is alive and looks again every few seconds; a copy
+                // would only join it. A stopped run's job needs no slot.
+                if ($next === null || ($run->stop_requested_at === null && $this->slots->isTakenFrom($run->connection_id, $next->id))) {
+                    continue;
+                }
+
+                $throttle = 'migration-reaper:redispatch:'.$next->id.($run->stop_requested_at === null ? '' : ':stop');
+
+                if (! Cache::add($throttle, true, self::REDISPATCH_THROTTLE_SECONDS)) {
                     continue;
                 }
 
                 $this->dispatcher->dispatchStep($next);
                 $redispatched++;
+
+                Log::info('The migration reaper handed the next step of a quiet run to the queue again.', [
+                    'run_id' => $run->id,
+                    'step_id' => $next->id,
+                    'run_status' => $run->status->value,
+                ]);
             } catch (Throwable $e) {
                 Log::error('The migration reaper could not wake a stuck run.', ['run_id' => $run->id, 'exception' => $e::class]);
             }
@@ -683,14 +770,20 @@ class MigrationReaper
 
     /**
      * The step to hand out again: the run holds its target, no step of it is
-     * active, every step before the first pending one is applied, and the last of
-     * them finished at least SILENCE seconds ago.
+     * active, and it has been quiet for at least SILENCE seconds.
+     *
+     *  - `queued`: every step is still pending; quiet since the approval. The
+     *    job starts the target before it claims, so the target may still be
+     *    ready (locked, for a retry run) or already running.
+     *  - `running`: the target is running and every step before the first
+     *    pending one is applied; quiet since the last of them finished.
      */
     private function stuckStep(MigrationRun $run): ?MigrationStep
     {
         $target = $run->target();
+        $queued = $run->status === MigrationRunStatus::Queued;
 
-        if ($target === null || $target->state !== MigrationTargetState::Running || $target->active_run_id !== $run->id) {
+        if ($target === null || $target->active_run_id !== $run->id || (! $queued && $target->state !== MigrationTargetState::Running)) {
             return null;
         }
 
@@ -698,23 +791,22 @@ class MigrationReaper
 
         $next = $steps->first(fn (MigrationStep $step) => $step->status === MigrationStepStatus::Pending);
 
-        if ($next === null) {
+        if ($next === null || $steps->contains(fn (MigrationStep $step) => in_array($step->status, [MigrationStepStatus::Running, MigrationStepStatus::Committing], true))) {
             return null;
         }
 
         $before = $steps->filter(fn (MigrationStep $step) => $step->sequence < $next->sequence);
 
-        if ($before->isEmpty() || $before->contains(fn (MigrationStep $step) => $step->status !== MigrationStepStatus::Applied)) {
+        // Only a queued run has nothing before its next step, and it has nothing but that.
+        if ($queued !== $before->isEmpty() || $before->contains(fn (MigrationStep $step) => $step->status !== MigrationStepStatus::Applied)) {
             return null;
         }
 
-        if ($steps->contains(fn (MigrationStep $step) => in_array($step->status, [MigrationStepStatus::Running, MigrationStepStatus::Committing], true))) {
-            return null;
-        }
+        $quietSince = $queued
+            ? $run->reviewed_at?->getTimestamp()
+            : $before->max(fn (MigrationStep $step) => $step->finished_at?->getTimestamp() ?? 0);
 
-        $finishedAt = $before->max(fn (MigrationStep $step) => $step->finished_at?->getTimestamp() ?? 0);
-
-        return $finishedAt > 0 && $finishedAt <= now()->subSeconds(self::SILENCE)->getTimestamp() ? $next : null;
+        return $quietSince > 0 && $quietSince <= now()->subSeconds(self::SILENCE)->getTimestamp() ? $next : null;
     }
 
     /** Notifications never undo or fail an outcome that is already written. */

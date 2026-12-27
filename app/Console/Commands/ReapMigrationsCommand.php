@@ -12,7 +12,8 @@ use Illuminate\Console\Command;
  */
 class ReapMigrationsCommand extends Command
 {
-    protected $signature = 'migrations:reap';
+    protected $signature = 'migrations:reap
+        {--step-deadline=60 : Seconds one step may wait for its target before this process is ended; the next pass leaves that connection alone for a while}';
 
     protected $description = 'Settle orphaned migration steps and re-dispatch stuck migration runs';
 
@@ -22,7 +23,8 @@ class ReapMigrationsCommand extends Command
             return self::SUCCESS;
         }
 
-        $result = $reaper->reap();
+        // This process runs nothing else, so the reaper may end it at a target that does not answer.
+        $result = $reaper->reap((int) $this->option('step-deadline'));
 
         $this->info("Settled {$result['settled']} step(s), {$result['deferred']} deferred, {$result['redispatched']} run(s) woken.");
 

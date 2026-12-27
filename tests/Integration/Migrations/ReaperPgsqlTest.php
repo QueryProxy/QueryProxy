@@ -14,11 +14,13 @@ use App\Enums\DbDriver;
 use App\Enums\MigrationLockReason;
 use App\Enums\MigrationRunStatus;
 use App\Enums\MigrationStepStatus;
+use App\Enums\MigrationStopMode;
 use App\Enums\MigrationTargetState;
 use App\Models\AuditLog;
 use App\Models\MigrationStep;
 use App\Services\Migrations\MigrationExecutor;
 use App\Services\Migrations\MigrationReaper;
+use App\Services\Migrations\MigrationStopService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Notification;
 use Tests\Integration\IntegrationTarget;
@@ -353,4 +355,79 @@ test('a step whose lease the reaper cut does not get it back between two stateme
         ->and($step->status)->toBe(MigrationStepStatus::Running)
         ->and($step->statements->pluck('ordinal')->all())->toBe([1])
         ->and($this->it->sinkCount())->toBe(0);
+});
+
+test('a first job lost before its claim: the reaper hands the run out again and every statement runs once', function (string $how) {
+    $w = $this->world;
+
+    $w->publish('CREATE TABLE {m1} (id INT NOT NULL PRIMARY KEY); INSERT INTO {sink} VALUES (1)');
+    $w->publish('INSERT INTO {sink} VALUES (2)');
+    $run = $w->approveApply();
+    $step = $w->step($run, 1);
+
+    $w->loseQueuedJob($how);
+
+    expect($run->fresh()->status)->toBe(MigrationRunStatus::Queued)
+        ->and($step->fresh()->status)->toBe(MigrationStepStatus::Pending)
+        ->and($w->waitingJobs())->toBe(0)
+        ->and(DB::table('failed_jobs')->count())->toBe($how === 'refused_claim' ? 1 : 0);
+
+    $w->ageApproval($run);
+
+    expect(app(MigrationReaper::class)->reap())->toBe(['settled' => 0, 'deferred' => 0, 'redispatched' => 1]);
+
+    $w->workQueue();
+
+    expect($run->fresh()->status)->toBe(MigrationRunStatus::Succeeded)
+        ->and($w->ledger())->toBe([1, 2])
+        ->and($this->it->sinkCount())->toBe(2)
+        ->and($w->target->fresh()->state)->toBe(MigrationTargetState::Ready);
+
+    // The reservation of the killed worker runs out: the queue fails that job, and nothing is touched.
+    $this->travel(2)->hours();
+    $w->workOnce();
+
+    expect(DB::table('jobs')->count())->toBe(0)
+        ->and($run->fresh()->status)->toBe(MigrationRunStatus::Succeeded)
+        ->and($this->it->sinkCount())->toBe(2);
+})->with(['refused_claim', 'killed_worker']);
+
+test('a second job for a run that only waited its turn changes nothing: every statement runs once', function () {
+    $w = $this->world;
+
+    $w->publish('INSERT INTO {sink} VALUES (1)');
+    $run = $w->approveApply();
+    $w->ageApproval($run);
+
+    // The first job is still on the queue, and the reaper cannot tell.
+    expect(app(MigrationReaper::class)->reap()['redispatched'])->toBe(1)
+        ->and($w->waitingJobs())->toBe(2);
+
+    $w->workQueue();
+
+    expect($run->fresh()->status)->toBe(MigrationRunStatus::Succeeded)
+        ->and($w->step($run, 1)->statements)->toHaveCount(1)
+        ->and($this->it->sinkCount())->toBe(1)
+        ->and(DB::table('failed_jobs')->count())->toBe(0);
+});
+
+test('a stranded run that was asked to stop ends stopped and leaves the target ready', function () {
+    $w = $this->world;
+
+    $w->publish('INSERT INTO {sink} VALUES (1)');
+    $run = $w->approveApply();
+    $w->loseQueuedJob('refused_claim');
+    $w->ageApproval($run);
+
+    app(MigrationStopService::class)->request($run->fresh(), $w->dba, MigrationStopMode::AfterStatement);
+
+    expect(app(MigrationReaper::class)->reap()['redispatched'])->toBe(1);
+
+    $w->workQueue();
+
+    expect($run->fresh()->status)->toBe(MigrationRunStatus::Stopped)
+        ->and($w->step($run, 1)->status)->toBe(MigrationStepStatus::NotApplied)
+        ->and($this->it->sinkCount())->toBe(0)
+        ->and($w->target->fresh()->state)->toBe(MigrationTargetState::Ready)
+        ->and($w->target->fresh()->active_run_id)->toBeNull();
 });

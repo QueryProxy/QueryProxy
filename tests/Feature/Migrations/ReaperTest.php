@@ -20,6 +20,7 @@ use App\Services\Connections\DynamicConnectionFactory;
 use App\Services\Execution\BackendCanceller;
 use App\Services\Execution\TargetSession;
 use App\Services\Migrations\ConnectionMigrationSlot;
+use App\Services\Migrations\Contracts\DispatchesMigrationSteps;
 use App\Services\Migrations\InvalidMigrationTransition;
 use App\Services\Migrations\MigrationChecksum;
 use App\Services\Migrations\MigrationExecutor;
@@ -28,8 +29,14 @@ use App\Services\Migrations\MigrationReaper;
 use App\Services\Migrations\MigrationResume;
 use App\Services\Migrations\MigrationRunService;
 use App\Services\Migrations\MigrationStateMachine;
+use App\Services\Migrations\MigrationStepDispatcher;
+use App\Services\Migrations\MigrationStopService;
 use Illuminate\Console\Scheduling\Schedule;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Notification;
+use Symfony\Component\Process\Exception\ProcessSignaledException;
+use Symfony\Component\Process\Process;
 use Tests\Support\MigrationLocks;
 use Tests\Support\MigrationRunWorld;
 
@@ -826,15 +833,252 @@ test('R4: a run that no longer holds its target is not woken', function () {
     expect(reap()['redispatched'])->toBe(0);
 });
 
+// --- R4: the first job was lost --------------------------------------------------
+
+/**
+ * A run approved $approvedAgo seconds ago whose first job never claimed its
+ * step: queued, every step pending, the target still held by the run. The one
+ * dispatch of the approval is all the recording dispatcher has.
+ *
+ * @return array{0: MigrationRunWorld, 1: MigrationRun, 2: MigrationStep}
+ */
+function strandedRun(int $approvedAgo = 300): array
+{
+    $world = MigrationRunWorld::make(2);
+    $run = $world->pendingRun(from: 1, to: 2);
+
+    app(MigrationRunApprovalService::class)->approve($run, $world->dba);
+
+    $run->refresh()->forceFill(['reviewed_at' => now()->subSeconds($approvedAgo)])->save();
+
+    return [$world, $run, $run->steps()->where('sequence', 1)->sole()];
+}
+
+test('R4: a queued run whose first job was lost is handed out again, and not every minute', function (MigrationTargetState $state) {
+    [$world, $run, $first] = strandedRun();
+    $world->target->forceFill(['state' => $state])->save();
+
+    expect(reap()['redispatched'])->toBe(1)
+        ->and($world->dispatcher->dispatched)->toBe([$first->id, $first->id]);
+
+    expect(reap()['redispatched'])->toBe(0);
+
+    // Ten minutes later it still has not moved: one more.
+    $this->travel(11)->minutes();
+
+    expect(reap()['redispatched'])->toBe(1)
+        ->and($world->dispatcher->dispatched)->toBe([$first->id, $first->id, $first->id])
+        ->and($run->fresh()->status)->toBe(MigrationRunStatus::Queued);
+})->with([
+    'the job never ran' => [MigrationTargetState::Ready],
+    'the job died between starting the target and claiming the step' => [MigrationTargetState::Running],
+    'a retry run on its locked target' => [MigrationTargetState::Locked],
+]);
+
+test('R4: a queued run that was approved only seconds ago is left to the worker', function () {
+    [$world, , $first] = strandedRun(approvedAgo: 60);
+
+    expect(reap()['redispatched'])->toBe(0)
+        ->and($world->dispatcher->dispatched)->toBe([$first->id]);
+});
+
+test('R4: a queued run that does not hold its target is not woken', function () {
+    [$world] = strandedRun();
+    $world->target->forceFill(['active_run_id' => null])->save();
+
+    expect(reap()['redispatched'])->toBe(0);
+});
+
+test('R4: a stop asked for gets one dispatch that an earlier one does not hold back', function () {
+    [$world, $run] = strandedRun();
+
+    expect(reap()['redispatched'])->toBe(1);
+
+    app(MigrationStopService::class)->request($run, $world->dba, MigrationStopMode::AfterStatement);
+
+    expect(reap()['redispatched'])->toBe(1)
+        ->and(reap()['redispatched'])->toBe(0);
+});
+
+test('R4: a stranded run that was asked to stop ends stopped through the real queue, and nothing is sent', function () {
+    [$world, $run, $first] = strandedRun();
+    app()->bind(DispatchesMigrationSteps::class, MigrationStepDispatcher::class);
+
+    app(MigrationStopService::class)->request($run, $world->dba, MigrationStopMode::AfterStatement);
+
+    expect(DB::table('jobs')->count())->toBe(0)
+        ->and(reap()['redispatched'])->toBe(1)
+        ->and(DB::table('jobs')->pluck('queue')->all())->toBe(['migrations']);
+
+    $this->artisan('queue:work', ['connection' => 'migrations', '--queue' => 'migrations', '--once' => true])->assertSuccessful();
+
+    $target = $world->target->fresh();
+
+    expect($run->fresh()->status)->toBe(MigrationRunStatus::Stopped)
+        ->and($first->fresh()->status)->toBe(MigrationStepStatus::NotApplied)
+        ->and($first->fresh()->statements)->toHaveCount(0)
+        ->and($target->state)->toBe(MigrationTargetState::Ready)
+        ->and($target->active_run_id)->toBeNull()
+        ->and(DB::table('jobs')->count())->toBe(0);
+});
+
+// --- R4: a job that waits for the connection's slot ------------------------------
+
+/** A migration of another project that holds the connection's slot. */
+function slotHolder(int $connectionId, MigrationStepStatus $status = MigrationStepStatus::Running): MigrationStep
+{
+    $holder = MigrationStep::factory()->create(['status' => $status, 'heartbeat_at' => now(), 'lease_expires_at' => now()->addHour()]);
+
+    expect(app(ConnectionMigrationSlot::class)->acquire($connectionId, $holder->id, 600))->toBeTrue();
+
+    return $holder;
+}
+
+test('R4: a job waiting for the connection slot gets no copy, and a lost one is found once the slot is free', function (string $kind) {
+    [$world, $run, $next] = match ($kind) {
+        'the first step of a queued run' => strandedRun(),
+        'a later step of a running run' => (fn (array $chain) => [$chain[0], $chain[1], $chain[3]])(brokenChain()),
+    };
+    $before = $world->dispatcher->dispatched;
+    $holder = slotHolder($world->connection->id);
+
+    expect(reap()['redispatched'])->toBe(0);
+
+    $this->travel(5)->minutes();
+
+    expect(reap()['redispatched'])->toBe(0)
+        ->and($world->dispatcher->dispatched)->toBe($before);
+
+    $holder->forceFill(['status' => MigrationStepStatus::Applied])->save();
+    app(ConnectionMigrationSlot::class)->release($holder->id);
+
+    // Nothing was counted against it while it waited: the very next pass hands it out.
+    expect(reap()['redispatched'])->toBe(1)
+        ->and($world->dispatcher->dispatched)->toBe([...$before, $next->id]);
+})->with(['the first step of a queued run', 'a later step of a running run']);
+
+test('R4: the slot a settled step still holds counts until its lease runs out', function () {
+    [$world] = strandedRun();
+    // A statement of it may still run on the target, so the slot was not released.
+    slotHolder($world->connection->id, MigrationStepStatus::Unknown);
+
+    expect(reap()['redispatched'])->toBe(0);
+
+    $this->travel(11)->minutes();
+
+    expect(reap()['redispatched'])->toBe(1);
+});
+
+test('R4: a stopped run is handed out although another step holds the slot', function () {
+    [$world, $run] = strandedRun();
+    slotHolder($world->connection->id);
+
+    app(MigrationStopService::class)->request($run, $world->dba, MigrationStopMode::AfterStatement);
+
+    expect(reap()['redispatched'])->toBe(1);
+});
+
+// --- a target that does not answer -----------------------------------------------
+
+/**
+ * `migrations:reap` as the scheduler starts it, in a process of its own on the
+ * application database in $database.
+ */
+function reapProcess(string $database, int $stepDeadline): Process
+{
+    return new Process([PHP_BINARY, base_path('artisan'), 'migrations:reap', "--step-deadline={$stepDeadline}"], base_path(), [
+        'APP_ENV' => 'testing',
+        'APP_KEY' => (string) config('app.key'),
+        // Never a cached configuration: it could name the developer's database.
+        'APP_CONFIG_CACHE' => $database.'.no-config-cache.php',
+        'DB_CONNECTION' => 'sqlite',
+        'DB_DATABASE' => $database,
+        'DB_URL' => '',
+        'DB_QUEUE_CONNECTION' => null,
+        // The mark on a connection has to be seen by the next process.
+        'CACHE_STORE' => 'database',
+        'QUERYPROXY_MIGRATIONS_ENABLED' => 'true',
+        'LOG_CHANNEL' => 'stderr',
+    ], timeout: 30);
+}
+
+test('a target that accepts and never answers ends one pass, and the other steps and R4 still get their turn', function (string $driver) {
+    $database = (string) tempnam(sys_get_temp_dir(), 'qp_reap_');
+    $original = DB::getDefaultConnection();
+    $silent = new Process([PHP_BINARY, base_path('tests/Support/silent_target.php'), $driver]);
+
+    try {
+        $silent->start();
+        $silent->waitUntil(fn (string $type, string $output) => str_contains($output, "\n"));
+        $port = (int) $silent->getOutput();
+
+        config(['database.connections.reaper_app' => ['database' => $database] + config('database.connections.sqlite')]);
+        DB::setDefaultConnection('reaper_app');
+        Artisan::call('migrate', ['--database' => 'reaper_app', '--force' => true]);
+
+        // First in line: a worker died on the target that is now frozen.
+        $mode = $driver === 'pgsql' ? MigrationTxMode::Transactional : MigrationTxMode::PerStatement;
+        [$frozen, $frozenRun, $stuck] = orphanedStep(['pg_xid' => $driver === 'pgsql' ? '1234' : null], $driver, $mode);
+        // No TLS settings: the stand-in speaks none, and it is the silence that is under test.
+        $frozen->connection->forceFill(['host' => '127.0.0.1', 'port' => (string) $port, 'options' => []])->save();
+        statementOf($stuck, 1, MigrationStatementStatus::Started);
+
+        // Behind it: a step that needs no answer from any target, and a run that lost its first job.
+        [, , $other] = orphanedStep(['backend_pid' => null, 'pg_xid' => null]);
+        strandedRun();
+
+        $first = reapProcess($database, 2);
+        $first->start();
+
+        try {
+            $first->wait();
+        } catch (ProcessSignaledException) {
+            // The point of it.
+        }
+
+        // The kernel ended it at the frozen target, with R4 done and nothing concluded about the step.
+        expect($first->getTermSignal())->toBe(SIGALRM, $first->getOutput().$first->getErrorOutput())
+            ->and(DB::table('jobs')->where('queue', 'migrations')->count())->toBe(1)
+            ->and($stuck->fresh()->status)->toBe(MigrationStepStatus::Running)
+            ->and($stuck->fresh()->statements->pluck('status.value')->all())->toBe(['started'])
+            ->and($frozenRun->fresh()->status)->toBe(MigrationRunStatus::Running)
+            ->and($frozen->target->fresh()->state)->toBe(MigrationTargetState::Running)
+            ->and(app(ConnectionMigrationSlot::class)->holder($frozen->connection->id))->toBe($stuck->id)
+            ->and(AuditLog::where('action', 'like', 'migration_run.step_%')->count())->toBe(0)
+            ->and($other->fresh()->status)->toBe(MigrationStepStatus::Running);
+
+        $second = reapProcess($database, 2);
+        $second->run();
+
+        expect($second->getExitCode())->toBe(0, $second->getOutput().$second->getErrorOutput())
+            ->and($second->getOutput())->toContain('Settled 1 step(s), 1 deferred')
+            ->and($other->fresh()->status)->toBe(MigrationStepStatus::NotApplied)
+            ->and($stuck->fresh()->status)->toBe(MigrationStepStatus::Running);
+
+        // Once the target answers again, the step the ended pass left behind is judged by the usual rules.
+        $this->canceller->shouldReceive('sessionExists')->andReturnFalse();
+        $this->canceller->shouldReceive('transactionStatus')->andReturn(BackendCanceller::XACT_COMMITTED);
+
+        expect(reap()['settled'])->toBe(1)
+            ->and($stuck->fresh()->status)->toBe($driver === 'pgsql' ? MigrationStepStatus::Applied : MigrationStepStatus::Unknown);
+    } finally {
+        $silent->stop(0);
+        DB::setDefaultConnection($original);
+        DB::purge('reaper_app');
+        @unlink($database);
+    }
+})->with(['pgsql', 'mysql']);
+
 // --- the command ---------------------------------------------------------------
 
-test('the command is scheduled every minute without overlapping', function () {
+test('the command is scheduled every minute without overlapping, and a dead pass does not block it for long', function () {
     $events = collect(app(Schedule::class)->events())
         ->filter(fn ($event) => str_contains($event->command, 'migrations:reap'));
 
     expect($events)->toHaveCount(1)
         ->and($events->first()->expression)->toBe('* * * * *')
-        ->and($events->first()->withoutOverlapping)->toBeTrue();
+        ->and($events->first()->withoutOverlapping)->toBeTrue()
+        ->and($events->first()->expiresAt)->toBe(10);
 });
 
 test('with the feature off the command does nothing and succeeds', function () {
