@@ -6,9 +6,158 @@ All notable changes to QueryProxy are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - Unreleased
+
+This release adds migration management, which is **off by default**, and closes
+further bypasses of the SQL guard on PostgreSQL connections. Every earlier
+release, 0.4.4 included, is affected by them: upgrade if you have PostgreSQL
+connections. It also changes how some query requests are judged and run,
+whether or not you turn migrations on, so read **Changed** and **Security**
+before you upgrade.
+
+Back up the data volume and the application database first: the container runs
+four new migrations on start (`2026_11_29_000001` to `2026_11_29_000004`), and
+rolling back to 0.4.4 means restoring that backup. No new setting is required.
+Upgrade steps are on the
+[upgrading page](https://queryproxy.com/docs/upgrading/).
+
+### Added
+
+- **Migration management.** Versioned SQL migrations for PostgreSQL, MySQL and
+  MariaDB targets, written and published in the web UI. A published migration
+  is frozen. Applying or rolling back is a run that needs approval from a DBA
+  other than the requester, in the web UI, Slack, Teams or the REST API. As
+  with query requests, a system administrator can override that rule, for
+  their own run too, with a written reason that is audited. QueryProxy keeps
+  the ledger of each target in its own database and creates no table on the
+  target. A migration that fails or is interrupted locks the
+  target until a DBA resolves it, and so does a stop unless it provably changed
+  nothing; there is no automatic rollback. The server versions assumed are
+  PostgreSQL 12, MySQL 8.0 and MariaDB 10.6 or later. CockroachDB, YugabyteDB,
+  SQL Server and SQLite targets are not supported, and adding a PostgreSQL
+  target needs a reachable server. See the
+  [migrations guide](https://queryproxy.com/docs/migrations/).
+- **To turn it on,** set `QUERYPROXY_MIGRATIONS_ENABLED=true` on every
+  container (web, workers and scheduler) and restart them. While it is off, the
+  migration pages and API endpoints answer `404`. It needs two processes:
+  - **A migration worker**, separate from the query worker. The image starts it
+    as the `worker-migrations` supervisord program. In a manual installation
+    run `php artisan queue:work migrations --queue=migrations --tries=1
+    --timeout=3610` under your process supervisor, with `--timeout` at
+    `QUERYPROXY_MIGRATION_TIMEOUT` plus 10. To run it as its own Compose
+    service instead, set `QUERYPROXY_RUN_MIGRATION_WORKER=false` on the app and
+    add a service with `init: true`
+    ([`docker-compose.yml`](docker-compose.yml) has an example).
+  - **The scheduler**, which now also runs `migrations:reap` every minute to
+    settle migrations whose worker is gone.
+
+  `php artisan queryproxy:doctor` warns about a stopped scheduler and about a
+  migration job that has waited over 60 seconds with no migration running, but
+  an idle queue does not show that a migration worker is up: check for its
+  process too (with the image, `docker top queryproxy` lists
+  `queue:work migrations`).
+- **A restart interrupts a running migration.** The migration worker gets 30
+  seconds to stop; a migration that needs longer is cut off and its target is
+  locked. Plan upgrades and rollouts around running migrations.
+- **New settings:**
+
+  | Variable | Default | Meaning |
+  | :-- | :-- | :-- |
+  | `QUERYPROXY_MIGRATIONS_ENABLED` | `false` | Turn migration management on |
+  | `QUERYPROXY_MIGRATION_TIMEOUT` | `3600` | Longest one migration may run, in seconds (at most `86400`) |
+  | `QUERYPROXY_MIGRATION_LOCK_TIMEOUT` | `5` | Seconds a migration statement waits for a lock on the target (at most `3600`) |
+  | `QUERYPROXY_RUN_MIGRATION_WORKER` | `true` | Run the migration worker inside the container |
+  | `MIGRATIONS_QUEUE_RETRY_AFTER` | timeout + 30 | `retry_after` of the `migrations` queue connection |
+
+  The `migrations` queue is kept in the application database, also when
+  `QUEUE_CONNECTION` points queries at Redis.
+- **Helm chart:** `config.migrationsEnabled` and `config.migrationTimeout`.
+  With an external application database the chart adds a `migration-worker`
+  Deployment (`migrationWorker.*`); with SQLite the all-in-one pod runs the
+  worker.
+- **REST API:** endpoints under `/api/v1/migration-projects` and
+  `/api/v1/migration-runs` to read projects, ledgers and runs, request a run,
+  and approve or reject it, with the new token scopes `migrations:read` and
+  `migrations:apply`. Writing, publishing, stopping, cancelling and resolving
+  stay in the web UI. The `qp` command-line client gets `qp migrate status` and
+  `qp migrate apply` in its own 0.5.0 release.
+- **Notifications and monitoring** for runs: in-app, optional e-mail and chat
+  messages, one reminder for a pending run
+  (`QUERYPROXY_PENDING_REMIND_AFTER`), the metrics
+  `queryproxy_migration_runs_total`, `queryproxy_migration_targets_locked` and
+  `queryproxy_migration_running`, and the doctor check `migration_worker`.
+- **Audit events** `migration_project.*`, `migration_target.*`, `migration.*`
+  and `migration_run.*`. If you validate exported events against
+  [`docs/audit-event.schema.json`](docs/audit-event.schema.json), update your
+  copy of the schema.
+- **Teams:** the action endpoint takes `run_id` in place of `request_id` for a
+  migration run. If a flow of yours builds that call, have it pass on whichever
+  of the two the card carries.
+
 ### Changed
 
+- **`approvals:write` tokens also approve and reject migration runs** once the
+  feature is on. Review who holds them before you turn it on.
+- **Approved requests are checked again, reads included, right before they
+  run.** A request that the current SQL guard refuses, or reads differently
+  from how it was approved, ends as `failed`, nothing is sent to the database,
+  and it has to be submitted again. This includes DDL requests submitted on
+  v0.1.0 or v0.1.1 that have not run yet: those releases did not record the DDL
+  flag. Where you can, run or withdraw what is waiting before you upgrade.
+- **PostgreSQL sessions have `standard_conforming_strings` on.** For a target
+  whose server, database or role sets it to `off`: SQL that relies on `\'`
+  escapes is now read differently, each session logs in twice, and behind a
+  connection pooler that drops or refuses the start-up parameter QueryProxy
+  refuses to run SQL there. In that case set the parameter to `on` for the
+  server, database or role, or connect without the pooler. This was not tested
+  against a real PgBouncer or RDS Proxy.
 - **On MySQL and MariaDB, a write request now gives up on a metadata lock after `QUERYPROXY_LOCK_TIMEOUT` (default 5 seconds).** Before, only row locks were bounded: a DDL statement such as `ALTER TABLE` on a table that another session was using kept waiting (on MySQL for the server default of a year, on MariaDB until the statement timeout), and every later query on that table queued behind it. The write session now sets `lock_wait_timeout`, so such a request ends as `failed` with a "Lock wait timeout exceeded" error. A single DDL or DML statement that failed this way changed nothing: submit it again when the table is free, or raise `QUERYPROXY_LOCK_TIMEOUT` (at most 3600). **A request with several statements, one of them DDL, may be partly applied: check the target database before submitting it again.** MySQL and MariaDB commit implicitly at DDL, so the rollback does not undo statements that ran before the failure, and running them again would apply them twice. The setting covers every metadata lock of the write session, so a write blocked by another session's schema change or backup lock now fails the same way. Read requests are unchanged.
+- **A query job that does not return 5 seconds after
+  `QUERYPROXY_EXECUTION_TIMEOUT` is ended together with its worker process,**
+  so a target that stopped answering can no longer hold a worker. Make sure
+  something restarts your workers (the image and the Helm chart do). A worker
+  container with its own command needs `init: true` in Compose or
+  `docker run --init`: as process 1 it cannot be ended this way. A manual
+  installation needs the PHP `pcntl` and `posix` extensions. The migration
+  worker has the same requirements.
+- **A long write on MySQL can now be cut off.** MySQL has no server-side time
+  limit for writes and DDL, so a statement running past the execution timeout
+  used to be waited for. Now the worker is ended and the server is asked to
+  kill the statement, which may leave the change undone or applied: check the
+  database. If you rely on such statements finishing, raise
+  `QUERYPROXY_EXECUTION_TIMEOUT` before you upgrade.
+- A write that is failed because its job timed out or its worker was lost now
+  says that it may have been applied.
+- In a request with several statements, the `;` between them is now on its own
+  line in the stored SQL, as shown in the UI, the API and the audit log.
+
+### Security
+
+- **SQL guard bypasses on PostgreSQL connections.** Every earlier release,
+  0.4.4 included, is affected: upgrade if you have PostgreSQL connections.
+  With certain dollar-quoted strings or operators, or on a session where
+  `standard_conforming_strings` was `off`, the server could run something other
+  than what QueryProxy had checked, including statements the guard is there to
+  refuse, such as a role change or a `DELETE` without `WHERE`. The guard now
+  reads this SQL the way PostgreSQL does, and refuses SQL whose statement
+  boundaries it cannot tell.
+- **The client encoding and `standard_conforming_strings` can no longer be
+  changed.** A statement that moves the client encoding away from UTF-8 is
+  refused on PostgreSQL, MySQL and MariaDB, and one that sets
+  `standard_conforming_strings` to anything but on is refused on PostgreSQL.
+  So are the forms that hand either setting back to the server's default
+  (`RESET`, `= DEFAULT`, `SET NAMES DEFAULT`), even when that default is UTF-8
+  or on. Scripts taken from a dump tool may hold such statements, for example
+  `SET character_set_client = @saved_cs_client`; remove them before you submit.
+
+### Fixed
+
+- The automatic row limit could be written in the wrong place, or a larger one
+  lowered wrongly, in a statement that holds non-ASCII text, which usually
+  ended in a syntax error.
+- A transaction with a line comment in front of a `;` no longer fails with a
+  syntax error. Requests submitted before the upgrade keep their stored form
+  and have to be submitted again.
 
 ## [0.4.4] - 2026-12-27
 
@@ -1479,7 +1628,8 @@ The first public release.
 - **Deployment** — zero-config `docker compose up` (app + worker + scheduler,
   SQLite default), published container image `ghcr.io/queryproxy/queryproxy`.
 
-[Unreleased]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.4...HEAD
+[Unreleased]: https://github.com/QueryProxy/QueryProxy/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.4...v0.5.0
 [0.4.4]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.1...v0.4.2

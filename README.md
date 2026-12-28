@@ -390,8 +390,10 @@ All pages are at [queryproxy.com/docs](https://queryproxy.com/docs).
 
 ## Project Status
 
-**Beta.** QueryProxy is at version 0.4.4; breaking changes can land in any 0.y
-release and are listed in the [changelog](CHANGELOG.md).
+**Beta.** This source tree is version 0.5.0; the newest published one is the
+[latest release](https://github.com/QueryProxy/QueryProxy/releases/latest).
+Breaking changes can land in any 0.y release and are listed in the
+[changelog](CHANGELOG.md).
 
 ## Contributing
 

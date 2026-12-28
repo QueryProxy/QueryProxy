@@ -10,6 +10,7 @@ use App\Models\AuditLog;
 use App\Models\Team;
 use App\Models\User;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Support\Facades\Schema;
 
 require '/var/www/html/vendor/autoload.php';
 
@@ -34,6 +35,32 @@ $seeded = AuditLog::where('action', 'like', 'upgrade.seed.%')->count();
 
 if ($seeded !== 5) {
     $problems[] = "expected 5 seeded audit records, found {$seeded}";
+}
+
+// 0.5.0 adds migration management: the upgrade creates its schema and leaves
+// the feature off.
+$migrationTables = [
+    'migration_projects',
+    'migration_targets',
+    'project_migrations',
+    'migration_runs',
+    'migration_steps',
+    'migration_statement_executions',
+    'connection_migration_slots',
+];
+
+foreach ($migrationTables as $table) {
+    if (! Schema::hasTable($table)) {
+        $problems[] = "the {$table} table was not created";
+    }
+}
+
+if (! Schema::hasColumn('chat_approval_tokens', 'migration_run_id')) {
+    $problems[] = 'the chat_approval_tokens.migration_run_id column was not added';
+}
+
+if (config('queryproxy.migrations.enabled') !== false) {
+    $problems[] = 'migration management is not off after the upgrade';
 }
 
 if ($problems !== []) {
