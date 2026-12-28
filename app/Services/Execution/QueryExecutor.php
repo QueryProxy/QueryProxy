@@ -82,16 +82,21 @@ class QueryExecutor
 
         $connection = $request->connection;
 
-        // The immutable log records the SQL that actually runs: query_requests
-        // rows are mutable and cascade-deletable, the audit trail is not.
-        audit()->record('request.execution_started', actor: $request->reviewer, request: $request, sql: $request->sql_prepared);
-
         $start = hrtime(true);
         $settled = false;
         $owned = false;
         $refusedByGuard = false;
 
         try {
+            // The immutable log records the SQL that actually runs: query_requests
+            // rows are mutable and cascade-deletable, the audit trail is not.
+            // Inside the try: a run that cannot be recorded sends nothing, and is
+            // failed here rather than by the job, which could not tell that.
+            audit()->record('request.execution_started', actor: $request->reviewer, request: $request, sql: $request->sql_prepared);
+
+            // The duration is the run's own, without the time the record took.
+            $start = hrtime(true);
+
             // The guard ran when the request was submitted, possibly by an
             // older release: judge every request again, reads and writes,
             // before anything is sent to the target. This comes before the SQL

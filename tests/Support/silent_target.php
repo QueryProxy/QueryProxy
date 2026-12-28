@@ -5,14 +5,16 @@
  * test file.
  *
  *   php tests/Support/silent_target.php <pgsql|mysql>
- *   php tests/Support/silent_target.php proxy <host> <port> <marker>
+ *   php tests/Support/silent_target.php proxy <host> <port> <marker> [server]
  *
  * pgsql lets the login through (no TLS) and never answers a query; mysql never
  * sends the greeting, so the client hangs in the handshake. proxy stands in
  * front of a real server and relays (no TLS) until a client sends a message
  * that holds <marker>: the server still gets that message, and from then on
  * nothing is relayed in either direction, for the old connections and for new
- * ones, as if the server had frozen. Output: the port it listens on, on
+ * ones, as if the server had frozen. With "server" the marker is awaited in what
+ * the server sends instead: the piece that holds it still reaches the client, so
+ * the silence falls in the middle of an answer. Output: the port it listens on, on
  * 127.0.0.1. It runs until it is killed, at most five minutes.
  */
 
@@ -26,6 +28,7 @@ $deadline = time() + 300;
 
 if (($argv[1] ?? '') === 'proxy') {
     [, , $host, $port, $marker] = $argv;
+    $fromServer = ($argv[5] ?? '') === 'server';
 
     // Stream id => [the socket, the one its bytes go to, whether it is the client's side].
     $routes = [];
@@ -76,7 +79,7 @@ if (($argv[1] ?? '') === 'proxy') {
                 }
             }
 
-            $frozen = $fromClient && str_contains($data, $marker);
+            $frozen = $fromClient !== $fromServer && str_contains($data, $marker);
         }
     }
 

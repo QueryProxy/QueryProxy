@@ -71,6 +71,7 @@
             "@php artisan test"
         ],
         "test:integration": [
+            "Composer\\Config::disableProcessTimeout",
             "@php artisan config:clear --ansi",
             "@php vendor/bin/pest --group=integration --group=live-appdb"
         ],
