@@ -86,7 +86,7 @@ COPY docker/supervisord.conf /etc/supervisord.conf
 COPY docker/php.ini /usr/local/etc/php/conf.d/queryproxy.ini
 
 RUN composer dump-autoload --optimize --no-dev \
-    && chmod +x docker/entrypoint.sh \
+    && chmod +x docker/entrypoint.sh docker/healthcheck.sh \
     && mkdir -p storage/app/private database \
     && ln -sfn ../storage/app/public public/storage \
     && ln -sf /dev/stdout /var/log/nginx/access.log \
@@ -123,7 +123,7 @@ USER www-data
 EXPOSE 7432
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=60s --retries=5 \
-    CMD curl -fsS http://localhost:7432/up || exit 1
+    CMD /var/www/html/docker/healthcheck.sh || exit 1
 
 ENTRYPOINT ["docker/entrypoint.sh"]
 CMD ["supervisord", "-c", "/etc/supervisord.conf"]

@@ -78,8 +78,10 @@ Upgrade steps are on the
 - **REST API:** endpoints under `/api/v1/migration-projects` and
   `/api/v1/migration-runs` to read projects, ledgers and runs, request a run,
   and approve or reject it, with the new token scopes `migrations:read` and
-  `migrations:apply`. Writing, publishing, stopping, cancelling and resolving
-  stay in the web UI. The `qp` command-line client gets `qp migrate status` and
+  `migrations:apply`. A run request with a body field the endpoint does not
+  take is refused with `422`, so that a misspelled `through_sequence` cannot
+  cover every pending migration. Writing, publishing, stopping, cancelling and
+  resolving stay in the web UI. The `qp` command-line client gets `qp migrate status` and
   `qp migrate apply` in its own 0.5.0 release.
 - **Notifications and monitoring** for runs: in-app, optional e-mail and chat
   messages, one reminder for a pending run
@@ -127,7 +129,10 @@ Upgrade steps are on the
   database. If you rely on such statements finishing, raise
   `QUERYPROXY_EXECUTION_TIMEOUT` before you upgrade.
 - A write that is failed because its job timed out or its worker was lost now
-  says that it may have been applied.
+  says that it may have been applied. So does a running write that was stopped
+  while the signal did not reach the database: the request stays `cancelled`
+  and keeps that warning, in the web UI and the API. A requester told that
+  somebody else stopped the write reads it in that notification too.
 - In a request with several statements, the `;` between them is now on its own
   line in the stored SQL, as shown in the UI, the API and the audit log.
 
@@ -149,6 +154,22 @@ Upgrade steps are on the
   (`RESET`, `= DEFAULT`, `SET NAMES DEFAULT`), even when that default is UTF-8
   or on. Scripts taken from a dump tool may hold such statements, for example
   `SET character_set_client = @saved_cs_client`; remove them before you submit.
+- **A failed statement's error message no longer repeats the statement.** In
+  earlier releases the stored message of a failed request ended with the whole
+  SQL, literal values included, so an `auditor`, who otherwise sees SQL with
+  its values hidden, could read them on the request page and in the audit log.
+  That SQL is now left out, as are the pieces of it the database driver quotes
+  that can carry a value (`near '…'`, `LINE n:`, PostgreSQL's inner statement
+  and data lines), so a MySQL or MariaDB syntax error usually reads `near ?`
+  with its line number. Where the error happened stays: the table, row,
+  function and line the database reports. Column masking rules keep applying,
+  also when only the statement names the column. A value the database names on
+  its own, as in `Duplicate entry '…'`, is still covered by the connection's
+  masking rules only. To clean messages already stored on requests, run
+  `php artisan queryproxy:mask-error-messages` (`--dry-run` counts them first).
+  Audit records already written are not changed.
+- A host name that holds the connection's user name or password is now redacted
+  from error messages as a whole. Earlier releases left part of it visible.
 
 ### Fixed
 
@@ -158,6 +179,10 @@ Upgrade steps are on the
 - A transaction with a line comment in front of a `;` no longer fails with a
   syntax error. Requests submitted before the upgrade keep their stored form
   and have to be submitted again.
+- The image's health check asks under a name the application answers to
+  (`APP_URL`'s host, or one of `TRUSTED_HOSTS`). With `APP_URL` on any host
+  but `localhost` it got a `400` and a working container was reported
+  `unhealthy`.
 
 ## [0.4.4] - 2026-12-27
 

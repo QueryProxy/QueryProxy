@@ -500,7 +500,10 @@ paths:
         apply covers the pending migrations from the first one up to
         `through_sequence`; a rollback takes back the migration applied last. A
         target holds one open run at a time, and a locked target takes none.
-        The scripts in the answer are `null` without `migrations:read`.
+        The fields are read from the body only. A body field this operation does
+        not take, or one of its fields sent in the query string, is refused with
+        `422`, so that a misspelled or misplaced `through_sequence` cannot widen
+        the range to every pending migration. The scripts in the answer are `null` without `migrations:read`.
       x-scopes-all: [migrations:apply]
       parameters:
         - $ref: '#/components/parameters/ProjectId'
@@ -535,7 +538,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '422':
-          description: The body is invalid, or the run cannot be opened (`errors.target`, `errors.sequence`, `errors.migration` or `errors.down_sql`).
+          description: The body is invalid or has an unknown field (an error under that field's name, listing the accepted ones), a field is sent in the query string, or the run cannot be opened (`errors.target`, `errors.sequence`, `errors.migration` or `errors.down_sql`).
           content:
             application/json:
               schema:
@@ -928,7 +931,9 @@ components:
           type: [integer, 'null']
         error_message:
           type: [string, 'null']
-          description: Why the run failed, with masking applied.
+          description: |
+            Why the run failed, with masking applied. On a `cancelled` write whose stop
+            signal did not reach the database: that the write may have been applied.
         result:
           type: object
           required: [available, row_count, truncated, columns]
@@ -1228,6 +1233,7 @@ components:
           $ref: '#/components/schemas/MigrationRun'
     CreateMigrationRun:
       type: object
+      additionalProperties: false
       required: [kind]
       properties:
         kind:

@@ -92,7 +92,7 @@
 
             @if ($request->error_message)
                 <x-ui.panel padded class="border-danger-line bg-danger-bg">
-                    <p class="eyebrow mb-1.5 text-danger">Execution error</p>
+                    <p class="eyebrow mb-1.5 text-danger">{{ $request->status === \App\Enums\QueryRequestStatus::Cancelled ? 'Outcome unknown' : 'Execution error' }}</p>
                     <pre class="overflow-x-auto font-mono text-[11.5px] leading-[1.7] text-danger">{{ $request->error_message }}</pre>
                 </x-ui.panel>
             @endif

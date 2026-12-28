@@ -2,6 +2,8 @@
 
 namespace App\Livewire\Requests;
 
+use App\Enums\DbDriver;
+use App\Enums\StatementType;
 use App\Models\QueryRequest;
 use App\Services\Approvals\ApprovalService;
 use Illuminate\Auth\Access\AuthorizationException;
@@ -60,9 +62,19 @@ class Show extends Component
 
         $this->queryRequest->refresh();
 
-        $this->notice = $signalled
-            ? null
-            : 'The request is marked cancelled, but the database could not be reached to cancel the statement. It ends on its own at the latest when the statement timeout is reached.';
+        $this->notice = $signalled ? null : $this->undeliveredStopNotice();
+    }
+
+    /** MySQL limits the run time of reads only, so a write there has no point in time to promise. */
+    private function undeliveredStopNotice(): string
+    {
+        $unbounded = $this->queryRequest->type === StatementType::Write
+            && $this->queryRequest->connection->driver === DbDriver::Mysql;
+
+        return 'The request is marked cancelled, but the database could not be reached to cancel the statement. '
+            .($unbounded
+                ? 'MySQL sets no time limit on a write, so it may still be running on the target.'
+                : 'It ends on its own at the latest when the statement timeout is reached.');
     }
 
     public function approve(ApprovalService $approvals): void

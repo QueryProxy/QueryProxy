@@ -6,6 +6,7 @@ use App\Enums\MailEvent;
 use App\Models\QueryRequest;
 use App\Models\User;
 use App\Notifications\Concerns\DeliversByMail;
+use App\Services\Approvals\ApprovalService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Notifications\Messages\MailMessage;
@@ -38,6 +39,10 @@ class QueryRequestStopped extends Notification implements ShouldQueue
                 $this->mailText($this->stoppedBy->name),
             ));
 
+        if ($this->warning() !== null) {
+            $message->line($this->warning());
+        }
+
         return $this->mailClosing($message->action('Open the request', route('requests.show', $request)));
     }
 
@@ -49,7 +54,19 @@ class QueryRequestStopped extends Notification implements ShouldQueue
         return [
             'query_request_id' => $this->request->id,
             'kind' => 'stopped',
-            'message' => sprintf('Request #%d was stopped by %s while it was running.', $this->request->id, $this->stoppedBy->name),
+            'message' => implode(' ', array_filter([
+                sprintf('Request #%d was stopped by %s while it was running.', $this->request->id, $this->stoppedBy->name),
+                $this->warning(),
+            ])),
         ];
+    }
+
+    /**
+     * Set when the stop left a warning on the request (ApprovalService::stop()):
+     * the requester must not submit the write again without looking.
+     */
+    private function warning(): ?string
+    {
+        return filled($this->request->error_message) ? ApprovalService::UNDELIVERED_STOP_NOTE : null;
     }
 }

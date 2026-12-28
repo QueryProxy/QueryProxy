@@ -256,6 +256,42 @@ test('a run the service or the validation refuses answers 422 and leaves no run'
     'a range on a rollback' => [['kind' => 'rollback', 'through_sequence' => 1], 'through_sequence'],
     'nothing to roll back' => [['kind' => 'rollback'], 'migration'],
     'a note that is too long' => [['kind' => 'apply', 'reason' => str_repeat('a', 1001)], 'reason'],
+    // The name the answer gives the end of the range; read as omitted, it would cover every pending migration.
+    'an unknown field' => [['kind' => 'apply', 'to_sequence' => 1], 'to_sequence'],
+    'an unknown field beside the known ones' => [['kind' => 'apply', 'through_sequence' => 1, 'reason' => 'r', 'force' => null], 'force'],
+]);
+
+test('the answer to an unknown field names it and the accepted ones, and reads the body only', function () {
+    $world = MigrationRunWorld::make();
+    $url = migrationUrls($world)['runs'];
+
+    asMigrationUser($world->dba)->postJson($url, ['kind' => 'apply', 'to_sequence' => 1])
+        ->assertUnprocessable()
+        ->assertJsonPath('errors.to_sequence.0', 'Unknown field "to_sequence". This endpoint takes kind, through_sequence, reason.');
+
+    // A form body is held to the same list.
+    asMigrationUser($world->dba)->post($url, ['kind' => 'apply', 'to_sequence' => 1], ['Accept' => 'application/json'])
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors('to_sequence');
+
+    expect(MigrationRun::count())->toBe(0);
+
+    asMigrationUser($world->dba)->postJson($url.'?trace=1', ['kind' => 'apply', 'through_sequence' => 1])->assertCreated();
+});
+
+test('a run is never read from the query string', function (string $query, array $body, string $field) {
+    $world = MigrationRunWorld::make();
+
+    asMigrationUser($world->dba)
+        ->postJson(migrationUrls($world)['runs'].$query, $body)
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors($field);
+
+    expect(MigrationRun::count())->toBe(0);
+})->with([
+    'everything in the query, a misspelled range included' => ['?kind=apply&to_sequence=1', [], 'kind'],
+    'everything in the query' => ['?kind=apply', [], 'kind'],
+    'the range in the query beside a body' => ['?through_sequence=1', ['kind' => 'apply'], 'through_sequence'],
 ]);
 
 test('only who may request a run in the web UI may request one here', function (string $role) {
