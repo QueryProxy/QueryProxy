@@ -325,7 +325,10 @@ class DynamicConnectionFactory
             $connection->database,
         ], fn ($value) => is_string($value) && $value !== ''));
 
-        return $secrets === [] ? $message : str_replace($secrets, '[redacted]', $message);
+        // strtr takes the longest value first at each place and does not read its own replacements again. One
+        // value after another would leave part of a host that holds the user name or the password. The mark
+        // stands for itself, so that a second pass does not find a value inside it.
+        return $secrets === [] ? $message : strtr($message, array_fill_keys($secrets, '[redacted]') + ['[redacted]' => '[redacted]']);
     }
 
     public function purge(Connection $connection): void

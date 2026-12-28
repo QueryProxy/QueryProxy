@@ -83,7 +83,7 @@ class MigrationRunResource extends JsonResource
                 'migration_id' => $step->migration_id,
                 'sequence' => $step->sequence,
                 'status' => $step->status->value,
-                // Stored redacted and masked (ErrorMessageSanitizer), yet it can quote the script.
+                // Stored without the statement text, redacted and masked (ErrorMessageSanitizer); it can name a value the database names.
                 'error_message' => $reads ? $step->error_message : null,
                 'started_at' => $step->started_at?->toIso8601String(),
                 'finished_at' => $step->finished_at?->toIso8601String(),

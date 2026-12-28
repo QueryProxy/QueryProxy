@@ -24,6 +24,7 @@ class Masker
      * Literals in an error message that may hold row values; leftmost match
      * wins. `dup`: MySQL `Duplicate entry '<v>' for key`. `key`: PostgreSQL
      * `Key (cols)=(<v>) already exists` (`keyLoose` for an unfamiliar suffix).
+     * The known endings are what stops `key` at the first of two keys in one line.
      * `row`: PostgreSQL `Failing row contains (<v>)`. `backtick`: a name, kept.
      * `single` / `double`: any quoted run; an unterminated run swallows the
      * rest of the text. Possessive quantifiers keep long messages clear of
@@ -32,7 +33,7 @@ class Masker
     private const TEXT_LITERAL_PATTERN = <<<'REGEX'
         ~
           (?<dupHead>Duplicate\ entry\ ')(?<dupValue>.*?)'\ for\ key\b
-        | (?<keyHead>\bKey\ \([^)]*\)=\()(?<keyValue>.*?)\)(?=\s+(?:already\ exists|is\ not\ present|is\ still\ referenced)\b|\W*\z)
+        | (?<keyHead>\bKey\ \([^)]*\)=\()(?<keyValue>.*?)\)(?=\s+(?:already\ exists|is\ not\ present|is\ still\ referenced|is\ duplicated|conflicts\ with)\b|\W*\z)
         | (?<keyLooseHead>\bKey\ \([^)]*\)=\()(?<keyLooseValue>[^)]*)\)?
         | (?<rowHead>Failing\ row\ contains\ \()(?<rowValue>.*?)(?:\)(?=\.?\s*(?:\(Connection:|\z))|\z)
         | `[^`]*+`
@@ -200,9 +201,14 @@ class Masker
      * Fail-closed: if PCRE cannot evaluate the text or a pattern, the whole
      * message becomes `*****`, as maskValue() does for a value.
      *
+     * A message that was cut down before masking also comes as it was, in
+     * $uncut. Cutting must not unmask anything: column names are read from
+     * $uncut (often only the statement names them), and a quote left unpaired
+     * in either of the two counts.
+     *
      * @param  Collection<int, MaskingRule>  $rules
      */
-    public function maskText(string $text, Collection $rules): string
+    public function maskText(string $text, Collection $rules, ?string $uncut = null): string
     {
         if ($text === '' || $rules->isEmpty()) {
             return $text;
@@ -211,14 +217,15 @@ class Masker
         // Invalid UTF-8 would fail the /u scans below; replace the bad bytes
         // rather than discarding the whole message.
         $text = mb_scrub($text);
+        $uncut = $uncut === null ? $text : mb_scrub($uncut);
 
-        $columnStrategy = $this->columnStrategyFor($text, $rules);
+        $columnStrategy = $this->columnStrategyFor($uncut, $rules);
 
         if ($columnStrategy === false) {
             return '*****';
         }
 
-        if ($columnStrategy !== null && $this->hasUnbalancedQuotes($text)) {
+        if ($columnStrategy !== null && ($this->hasUnbalancedQuotes($text) || $this->hasUnbalancedQuotes($uncut))) {
             return '*****';
         }
 

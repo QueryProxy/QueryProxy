@@ -147,6 +147,43 @@ test('a failed query stores, audits and notifies a masked error message', functi
         ->and($notification->data['message'])->not->toContain('dup@example.com');
 });
 
+test("an auditor reads nothing of the statement from a failed query's message", function () {
+    [$request, , $team] = executionSetup(
+        "INSERT INTO customers (id, name) VALUES (1, 'orchid-lantern')",
+        ['type' => 'write'],
+    );
+    $auditor = User::factory()->create();
+    $team->users()->attach($auditor, ['role' => 'auditor']);
+
+    app(QueryExecutor::class)->execute($request);
+
+    expect($request->fresh()->error_message)->toBe('SQLSTATE[23000]: Integrity constraint violation: 19 UNIQUE constraint failed: customers.id')
+        ->and(AuditLog::where('action', 'request.execution_failed')->sole()->metadata['error'])->not->toContain('orchid');
+
+    $this->actingAs($auditor)->withSession(['current_team_id' => $team->id])
+        ->get(route('requests.show', $request))
+        ->assertSee('UNIQUE constraint failed')
+        ->assertDontSee('orchid-lantern');
+});
+
+test('a column rule masks a failed write though only the statement names the column', function (string $column) {
+    [$request, $dbFile, $team] = executionSetup(
+        "INSERT INTO customers (name, {$column}) VALUES ('Dup', 'AB-7731')",
+        ['type' => 'write'],
+    );
+    // The team has the default rules (`*token*` among them); `salary` is one it wrote itself.
+    MaskingRule::create(['team_id' => $team->id, 'name' => 'Salaries', 'match_type' => 'column', 'pattern' => 'salary', 'strategy' => 'full']);
+    $pdo = new PDO('sqlite:'.$dbFile);
+    $pdo->exec("ALTER TABLE customers ADD COLUMN {$column} TEXT");
+    $pdo->exec("CREATE TRIGGER refuse BEFORE INSERT ON customers BEGIN SELECT RAISE(ABORT, 'rejected value ''AB-7731'''); END");
+    unset($pdo);
+
+    app(QueryExecutor::class)->execute($request);
+
+    expect($request->fresh()->error_message)->toEndWith("rejected value '*****'")
+        ->and(AuditLog::where('action', 'request.execution_failed')->sole()->metadata['error'])->toBe($request->fresh()->error_message);
+})->with(['account_token', 'salary']);
+
 test('a failed query with no sensitive content keeps its readable error message', function () {
     [$request] = executionSetup('SELECT * FROM missing_table LIMIT 10');
 
