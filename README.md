@@ -349,7 +349,7 @@ docker run --rm -v queryproxy-data:/data -v "$PWD":/backup alpine \
 docker run -d --name queryproxy -p 7432:7432 \
   --env-file queryproxy.env \
   -v queryproxy-data:/var/www/html/storage/app \
-  queryproxy/queryproxy:0.4.4
+  queryproxy/queryproxy:0.4.5
 ```
 
 ## Verifying Releases

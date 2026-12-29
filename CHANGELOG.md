@@ -10,14 +10,14 @@ All notable changes to QueryProxy are documented here. The format follows
 
 This release adds migration management, which is **off by default**, and closes
 further bypasses of the SQL guard on PostgreSQL connections. Every earlier
-release, 0.4.4 included, is affected by them: upgrade if you have PostgreSQL
+release, 0.4.5 included, is affected by them: upgrade if you have PostgreSQL
 connections. It also changes how some query requests are judged and run,
 whether or not you turn migrations on, so read **Changed** and **Security**
 before you upgrade.
 
 Back up the data volume and the application database first: the container runs
 four new migrations on start (`2026_11_29_000001` to `2026_11_29_000004`), and
-rolling back to 0.4.4 means restoring that backup. No new setting is required.
+rolling back to 0.4.5 means restoring that backup. No new setting is required.
 Upgrade steps are on the
 [upgrading page](https://queryproxy.com/docs/upgrading/).
 
@@ -139,7 +139,7 @@ Upgrade steps are on the
 ### Security
 
 - **SQL guard bypasses on PostgreSQL connections.** Every earlier release,
-  0.4.4 included, is affected: upgrade if you have PostgreSQL connections.
+  0.4.5 included, is affected: upgrade if you have PostgreSQL connections.
   With certain dollar-quoted strings or operators, or on a session where
   `standard_conforming_strings` was `off`, the server could run something other
   than what QueryProxy had checked, including statements the guard is there to
@@ -190,13 +190,6 @@ Upgrade steps are on the
   have been able to. In the audit log, the same cases are a `request.submitted`
   and a `request.approved` record of one request with the same user.
 
-- **Dependencies with published security advisories are updated,** among them
-  Livewire 4.4.14, which fixes a critical remote code execution
-  ([GHSA-cj62-77f8-5j8p](https://github.com/livewire/livewire/security/advisories/GHSA-cj62-77f8-5j8p)).
-  Earlier releases, 0.4.4 included, ship an affected version. If you believe your installation was
-  targeted, rotate `APP_KEY` and the credentials it holds. The others are
-  `egulias/email-validator`, `league/commonmark`, `nette/utils` and `predis/predis`.
-
 ### Fixed
 
 - The automatic row limit could be written in the wrong place, or a larger one
@@ -209,6 +202,32 @@ Upgrade steps are on the
   (`APP_URL`'s host, or one of `TRUSTED_HOSTS`). With `APP_URL` on any host
   but `localhost` it got a `400` and a working container was reported
   `unhealthy`.
+
+## [0.4.5] - 2026-12-29
+
+A security release: it updates five bundled dependencies and adds no features
+or migrations. **Every earlier release is affected by the critical Livewire
+advisory below. Upgrade now.**
+
+### Security
+
+- **`livewire/livewire` updated from 4.4.13 to 4.4.14** for a critical remote
+  code execution
+  ([GHSA-cj62-77f8-5j8p](https://github.com/livewire/livewire/security/advisories/GHSA-cj62-77f8-5j8p)).
+  An attacker who can reach a paginated page can run code on the server and read
+  `APP_KEY`, the configuration and the application database. In QueryProxy those
+  pages need a signed-in user, but a low-privilege role is enough. There is no
+  workaround. If you believe your installation was targeted, rotate `APP_KEY`
+  and the credentials QueryProxy holds, target database credentials included,
+  after you upgrade. Stored credentials are encrypted with `APP_KEY`, so move the
+  old key into `APP_PREVIOUS_KEYS` when you change it, see
+  [Application key](https://queryproxy.com/docs/configuration/#application-key-and-https).
+- `egulias/email-validator` updated from 4.0.5 to 4.0.7
+  (GHSA-gqww-hx7q-rvqm, GHSA-8fc8-4g95-gg3h), `league/commonmark` from 2.11.4 to
+  2.12.0 (GHSA-5gh6-chcf-gvwv), `nette/utils` from 4.1.6 to 4.1.7
+  (GHSA-hccp-p4jh-xqp3) and `predis/predis` from 3.8.2 to 3.9.0
+  (GHSA-76pm-m236-89rf). Whether these can be exploited through QueryProxy was
+  not assessed.
 
 ## [0.4.4] - 2026-12-27
 
@@ -1680,7 +1699,8 @@ The first public release.
   SQLite default), published container image `ghcr.io/queryproxy/queryproxy`.
 
 [Unreleased]: https://github.com/QueryProxy/QueryProxy/compare/v0.5.0...HEAD
-[0.5.0]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.4...v0.5.0
+[0.5.0]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.5...v0.5.0
+[0.4.5]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.1...v0.4.2
