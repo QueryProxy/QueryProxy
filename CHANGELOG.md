@@ -171,6 +171,13 @@ Upgrade steps are on the
 - A host name that holds the connection's user name or password is now redacted
   from error messages as a whole. Earlier releases left part of it visible.
 
+- **Dependencies with published security advisories are updated,** among them
+  Livewire 4.4.14, which fixes a critical remote code execution
+  ([GHSA-cj62-77f8-5j8p](https://github.com/livewire/livewire/security/advisories/GHSA-cj62-77f8-5j8p)).
+  Earlier releases, 0.4.4 included, ship an affected version. If you believe your installation was
+  targeted, rotate `APP_KEY` and the credentials it holds. The others are
+  `egulias/email-validator`, `league/commonmark`, `nette/utils` and `predis/predis`.
+
 ### Fixed
 
 - The automatic row limit could be written in the wrong place, or a larger one
