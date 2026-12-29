@@ -31,6 +31,9 @@ class ProjectMigration extends Model
     protected function casts(): array
     {
         return [
+            'project_id' => 'integer',
+            'created_by' => 'integer',
+            'published_by' => 'integer',
             'sequence' => 'integer',
             'status' => ProjectMigrationStatus::class,
             'tx_mode' => MigrationTxMode::class,

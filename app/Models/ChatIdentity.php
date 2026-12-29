@@ -11,6 +11,13 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 #[Fillable(['user_id', 'provider', 'external_id', 'team_id'])]
 class ChatIdentity extends Model
 {
+    protected function casts(): array
+    {
+        return [
+            'user_id' => 'integer',
+        ];
+    }
+
     /**
      * Slack identities of one workspace. `team_id` is the Slack workspace id
      * (not a QueryProxy team): a Slack member id means something only inside

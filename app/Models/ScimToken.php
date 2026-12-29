@@ -20,6 +20,7 @@ class ScimToken extends Model
     protected function casts(): array
     {
         return [
+            'created_by' => 'integer',
             'last_used_at' => 'datetime',
             'revoked_at' => 'datetime',
         ];

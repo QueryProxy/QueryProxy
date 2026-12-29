@@ -28,6 +28,9 @@ class MigrationStep extends Model
     protected function casts(): array
     {
         return [
+            'run_id' => 'integer',
+            'migration_id' => 'integer',
+            'resolved_by' => 'integer',
             'sequence' => 'integer',
             'tx_mode' => MigrationTxMode::class,
             'status' => MigrationStepStatus::class,

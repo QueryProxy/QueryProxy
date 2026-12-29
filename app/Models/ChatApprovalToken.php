@@ -34,6 +34,8 @@ class ChatApprovalToken extends Model
     protected function casts(): array
     {
         return [
+            'query_request_id' => 'integer',
+            'migration_run_id' => 'integer',
             'expires_at' => 'datetime',
             'used_at' => 'datetime',
         ];

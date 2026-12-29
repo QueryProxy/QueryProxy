@@ -20,6 +20,8 @@ class MaskingRule extends Model
     protected function casts(): array
     {
         return [
+            'team_id' => 'integer',
+            'connection_id' => 'integer',
             'match_type' => MaskMatchType::class,
             'strategy' => MaskStrategy::class,
             'enabled' => 'boolean',

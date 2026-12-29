@@ -35,6 +35,12 @@ class MigrationRun extends Model
     protected function casts(): array
     {
         return [
+            'project_id' => 'integer',
+            'connection_id' => 'integer',
+            'retry_of_run_id' => 'integer',
+            'requested_by' => 'integer',
+            'reviewed_by' => 'integer',
+            'stop_requested_by' => 'integer',
             'kind' => MigrationRunKind::class,
             'status' => MigrationRunStatus::class,
             'stop_mode' => MigrationStopMode::class,

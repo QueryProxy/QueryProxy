@@ -20,6 +20,8 @@ class ChatIntegration extends Model
     protected function casts(): array
     {
         return [
+            'team_id' => 'integer',
+            'installed_by' => 'integer',
             'provider' => ChatProvider::class,
             'webhook_url' => 'encrypted',
             'signing_secret' => 'encrypted',

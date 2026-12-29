@@ -78,6 +78,8 @@ class Connection extends Model
     protected function casts(): array
     {
         return [
+            'team_id' => 'integer',
+            'created_by' => 'integer',
             'driver' => DbDriver::class,
             'host' => 'encrypted',
             'port' => 'encrypted',

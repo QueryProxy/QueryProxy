@@ -23,6 +23,10 @@ class AuditLog extends Model
     protected function casts(): array
     {
         return [
+            'team_id' => 'integer',
+            'user_id' => 'integer',
+            'query_request_id' => 'integer',
+            'connection_id' => 'integer',
             'metadata' => 'array',
             'created_at' => 'datetime',
         ];

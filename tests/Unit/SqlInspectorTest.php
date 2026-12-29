@@ -3035,10 +3035,16 @@ test('a WHERE clause too deeply nested to evaluate is refused, not exhausting me
     // and exhausted a 128M memory_limit with a fatal error.
     $sql = 'DELETE FROM t WHERE '.str_repeat('(id=1 OR ', 1000).'id=2'.str_repeat(')', 1000);
 
+    // Measured, not left to memory_limit: the suite runs with room to spare.
+    gc_collect_cycles();
+    memory_reset_peak_usage();
+    $memory = memory_get_usage();
     $result = inspect($sql, $driver);
+    $peak = memory_get_peak_usage() - $memory;
 
     expect($result->passes())->toBeFalse()
-        ->and($result->violations)->toContain('Statement 1: DELETE with a WHERE clause too complex to verify is not allowed.');
+        ->and($result->violations)->toContain('Statement 1: DELETE with a WHERE clause too complex to verify is not allowed.')
+        ->and($peak)->toBeLessThan(32 * 1024 * 1024);
 })->with('every driver');
 
 test('a moderately nested or long WHERE clause is still evaluated', function () {

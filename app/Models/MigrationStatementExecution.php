@@ -27,6 +27,7 @@ class MigrationStatementExecution extends Model
     protected function casts(): array
     {
         return [
+            'step_id' => 'integer',
             'ordinal' => 'integer',
             'status' => MigrationStatementStatus::class,
             'affected_rows' => 'integer',

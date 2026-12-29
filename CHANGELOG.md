@@ -170,6 +170,25 @@ Upgrade steps are on the
   Audit records already written are not changed.
 - A host name that holds the connection's user name or password is now redacted
   from error messages as a whole. Earlier releases left part of it visible.
+- **Self-approval was possible with SQL Server as the application database.**
+  Releases 0.4.0 to 0.4.5 are affected there; installations on SQLite, MySQL,
+  MariaDB or PostgreSQL are not. The driver returns ids as strings, so
+  QueryProxy did not recognise the author of a request: a DBA could approve
+  their own query request in the web UI, over the API, from Slack and from
+  Teams. No reason was asked for, and the audit log records such an approval as
+  an ordinary one (`override: false`), so searching for overrides does not find
+  it. The same bug kept requesters from seeing and cancelling their own
+  requests. Upgrade, then list the requests that their own author approved:
+
+  ```sql
+  SELECT id, user_id, status, review_channel, reviewed_at
+  FROM query_requests
+  WHERE reviewed_by = user_id AND status <> 'rejected';
+  ```
+
+  A system admin may approve their own request; nobody else in that list should
+  have been able to. In the audit log, the same cases are a `request.submitted`
+  and a `request.approved` record of one request with the same user.
 
 - **Dependencies with published security advisories are updated,** among them
   Livewire 4.4.14, which fixes a critical remote code execution

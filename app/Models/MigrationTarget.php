@@ -30,6 +30,8 @@ class MigrationTarget extends Model
     protected function casts(): array
     {
         return [
+            'project_id' => 'integer',
+            'connection_id' => 'integer',
             'state' => MigrationTargetState::class,
             'locked_reason' => MigrationLockReason::class,
             'active_run_id' => 'integer',

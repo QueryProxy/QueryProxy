@@ -22,6 +22,8 @@ class MigrationProject extends Model
     protected function casts(): array
     {
         return [
+            'team_id' => 'integer',
+            'created_by' => 'integer',
             'last_sequence' => 'integer',
         ];
     }
