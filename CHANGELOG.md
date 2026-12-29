@@ -6,6 +6,32 @@ All notable changes to QueryProxy are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-29
+
+A security release: it updates five bundled dependencies and adds no features
+or migrations. **Every earlier release is affected by the critical Livewire
+advisory below. Upgrade now.**
+
+### Security
+
+- **`livewire/livewire` updated from 4.4.13 to 4.4.14** for a critical remote
+  code execution
+  ([GHSA-cj62-77f8-5j8p](https://github.com/livewire/livewire/security/advisories/GHSA-cj62-77f8-5j8p)).
+  An attacker who can reach a paginated page can run code on the server and read
+  `APP_KEY`, the configuration and the application database. In QueryProxy those
+  pages need a signed-in user, but a low-privilege role is enough. There is no
+  workaround. If you believe your installation was targeted, rotate `APP_KEY`
+  and the credentials QueryProxy holds, target database credentials included,
+  after you upgrade. Stored credentials are encrypted with `APP_KEY`, so move the
+  old key into `APP_PREVIOUS_KEYS` when you change it, see
+  [Application key](https://queryproxy.com/docs/configuration/#application-key-and-https).
+- `egulias/email-validator` updated from 4.0.5 to 4.0.7
+  (GHSA-gqww-hx7q-rvqm, GHSA-8fc8-4g95-gg3h), `league/commonmark` from 2.11.4 to
+  2.12.0 (GHSA-5gh6-chcf-gvwv), `nette/utils` from 4.1.6 to 4.1.7
+  (GHSA-hccp-p4jh-xqp3) and `predis/predis` from 3.8.2 to 3.9.0
+  (GHSA-76pm-m236-89rf). Whether these can be exploited through QueryProxy was
+  not assessed.
+
 ## [0.4.4] - 2026-12-27
 
 A security release: it fixes a bypass of the SQL guard and updates one bundled
@@ -1475,7 +1501,8 @@ The first public release.
 - **Deployment** — zero-config `docker compose up` (app + worker + scheduler,
   SQLite default), published container image `ghcr.io/queryproxy/queryproxy`.
 
-[Unreleased]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.4...HEAD
+[Unreleased]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.5...HEAD
+[0.4.5]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/QueryProxy/QueryProxy/compare/v0.4.1...v0.4.2
