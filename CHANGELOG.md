@@ -6,7 +6,7 @@ All notable changes to QueryProxy are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.5.0] - Unreleased
+## [0.5.0] - 2026-12-30
 
 This release adds migration management, which is **off by default**, and closes
 further bypasses of the SQL guard on PostgreSQL connections. Every earlier
