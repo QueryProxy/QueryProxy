@@ -29,6 +29,12 @@ class TokenService
 
     public const SCOPE_APPROVALS_WRITE = 'approvals:write';
 
+    /** Migration projects, their migrations, ledgers and runs (ADR-031). */
+    public const SCOPE_MIGRATIONS_READ = 'migrations:read';
+
+    /** Request an apply or a rollback run; it still needs approval. */
+    public const SCOPE_MIGRATIONS_APPLY = 'migrations:apply';
+
     public const MAX_NAME_LENGTH = 100;
 
     /** @return list<string> */
@@ -39,6 +45,8 @@ class TokenService
             self::SCOPE_REQUESTS_READ,
             self::SCOPE_RESULTS_READ,
             self::SCOPE_APPROVALS_WRITE,
+            self::SCOPE_MIGRATIONS_READ,
+            self::SCOPE_MIGRATIONS_APPLY,
         ];
     }
 

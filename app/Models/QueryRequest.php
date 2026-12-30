@@ -32,6 +32,14 @@ class QueryRequest extends Model
     protected function casts(): array
     {
         return [
+            'team_id' => 'integer',
+            'connection_id' => 'integer',
+            'user_id' => 'integer',
+            'reviewed_by' => 'integer',
+            'statement_count' => 'integer',
+            'duration_ms' => 'integer',
+            'affected_rows' => 'integer',
+            'result_row_count' => 'integer',
             'status' => QueryRequestStatus::class,
             'type' => StatementType::class,
             'is_transaction' => 'boolean',

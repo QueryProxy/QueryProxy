@@ -14,6 +14,11 @@
         <x-ui.chip :active="$tab === 'access'" wire:click="showTab('access')" :aria-current="$tab === 'access' ? 'true' : null">
             Access requests · {{ $grantRequests->total() }}
         </x-ui.chip>
+        @if ($runs !== null)
+            <x-ui.chip :active="$tab === 'migrations'" wire:click="showTab('migrations')" :aria-current="$tab === 'migrations' ? 'true' : null">
+                Migration runs · {{ $runs->total() }}
+            </x-ui.chip>
+        @endif
     </nav>
 
     @if ($tab === 'access')
@@ -96,6 +101,96 @@
 
         @if ($grantRequests->hasPages())
             <div class="mt-0.5">{{ $grantRequests->links() }}</div>
+        @endif
+    </div>
+    @elseif ($tab === 'migrations' && $runs !== null)
+    <div class="flex flex-col gap-3">
+        @foreach (['run', 'migration', 'target'] as $key)
+            @error($key)
+                <x-ui.alert tone="danger" icon="alert" role="alert">{{ $message }}</x-ui.alert>
+            @enderror
+        @endforeach
+
+        @forelse ($runs as $run)
+            @php
+                $card = $runCards->get($run->id);
+                $isOwnRun = $run->requested_by === auth()->id() && ! auth()->user()->isAdmin();
+                $isRollback = $run->kind === \App\Enums\MigrationRunKind::Rollback;
+            @endphp
+
+            <x-ui.panel wire:key="run-{{ $run->id }}">
+                <x-slot:header>
+                    <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
+                        <a href="{{ route('migrations.runs.review', $run) }}" class="whitespace-nowrap font-mono text-[12px] text-accent hover:brightness-125">Run #{{ $run->id }}</a>
+                        <span class="min-w-0 break-words text-[13px] font-medium text-ink">{{ $run->project->name }}</span>
+                        <x-ui.badge :tone="$isRollback ? 'danger' : 'accent'">{{ $run->kind->label() }}</x-ui.badge>
+                        <span class="ml-auto min-w-0 break-words font-mono text-[11px] text-mute-3">
+                            {{ $run->requester->name }} · {{ $run->connection->name }} · {{ $run->created_at->diffForHumans() }}
+                        </span>
+                    </div>
+                </x-slot:header>
+
+                <div class="flex flex-col gap-2.5 p-3.5">
+                    @include('livewire.migrations.partials.run-scripts', [...$card, 'run' => $run, 'showScripts' => $card['inline']])
+
+                    @unless ($card['inline'])
+                        <x-ui.alert tone="pending" icon="alert">The scripts of this run are too long to read here. Open the review screen to read them and to decide.</x-ui.alert>
+                    @endunless
+                </div>
+
+                @if ($run->note)
+                    <div class="border-t border-line px-3.5 py-3">
+                        <div class="eyebrow mb-1.5">Requester's note</div>
+                        <p class="whitespace-pre-line break-words text-[12.5px] text-ink-3">{{ $run->note }}</p>
+                    </div>
+                @endif
+
+                <x-slot:footer>
+                    @if ($isOwnRun)
+                        <span class="font-mono text-[11px] text-mute-3">Your own request — a second DBA has to decide.</span>
+                        <x-ui.btn :href="route('migrations.runs.review', $run)" class="ml-auto">Open</x-ui.btn>
+                    @elseif ($overridingRunId === $run->id && $card['inline'])
+                        <form wire:submit="approveRun({{ $run->id }})" class="flex w-full flex-wrap items-end gap-2.5">
+                            <x-ui.field label="Override reason" hint="required — written to the audit log" for="run-reason-{{ $run->id }}" class="min-w-[14rem] flex-1" :error="$errors->first('reason')">
+                                <x-ui.input id="run-reason-{{ $run->id }}" type="text" wire:model="runReason" autofocus maxlength="1000"
+                                            placeholder="Why does this need approving outside the normal DBA review?" />
+                            </x-ui.field>
+                            <x-ui.btn type="submit" variant="ok" icon="check">Approve by override</x-ui.btn>
+                            <x-ui.btn wire:click="closeRunDecision">Cancel</x-ui.btn>
+                        </form>
+                    @elseif ($rejectingRunId === $run->id)
+                        <form wire:submit="rejectRun" class="flex w-full flex-wrap items-end gap-2.5">
+                            <x-ui.field label="Rejection reason" for="run-rejection-{{ $run->id }}" class="min-w-[14rem] flex-1" :error="$errors->first('runRejectionReason')">
+                                <x-ui.input id="run-rejection-{{ $run->id }}" type="text" wire:model="runRejectionReason" autofocus maxlength="1000"
+                                            placeholder="Why is this run being rejected?" />
+                            </x-ui.field>
+                            <x-ui.btn type="submit" variant="danger">Confirm rejection</x-ui.btn>
+                            <x-ui.btn wire:click="closeRunDecision">Cancel</x-ui.btn>
+                        </form>
+                    @else
+                        <div class="flex w-full flex-wrap items-center justify-end gap-2.5">
+                            <x-ui.btn :href="route('migrations.runs.review', $run)" class="mr-auto">Review scripts</x-ui.btn>
+                            <x-ui.btn wire:click="startRunReject({{ $run->id }})" variant="danger" icon="x">Reject</x-ui.btn>
+                            @if ($card['inline'])
+                                @if ($card['override'])
+                                    <x-ui.btn wire:click="startRunOverride({{ $run->id }})" variant="ok" icon="check">Approve (override)…</x-ui.btn>
+                                @else
+                                    <x-ui.btn wire:click="approveRun({{ $run->id }})" wire:confirm="Approve and execute run #{{ $run->id }} on {{ $run->connection->name }}?"
+                                              variant="ok" icon="check">Approve &amp; execute</x-ui.btn>
+                                @endif
+                            @endif
+                        </div>
+                    @endif
+                </x-slot:footer>
+            </x-ui.panel>
+        @empty
+            <x-ui.panel>
+                <x-ui.empty>No migration runs waiting.</x-ui.empty>
+            </x-ui.panel>
+        @endforelse
+
+        @if ($runs->hasPages())
+            <div class="mt-0.5">{{ $runs->links() }}</div>
         @endif
     </div>
     @else

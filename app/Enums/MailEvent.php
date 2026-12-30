@@ -14,6 +14,10 @@ enum MailEvent: string
     case RequestReminder = 'request_reminder';
     case GrantRequested = 'grant_requested';
     case GrantDecided = 'grant_decided';
+    case MigrationRunSubmitted = 'migration_run_submitted';
+    case MigrationRunDecided = 'migration_run_decided';
+    case MigrationRunFinished = 'migration_run_finished';
+    case MigrationTargetLocked = 'migration_target_locked';
 
     /** @return list<string> */
     public static function values(): array
@@ -30,6 +34,10 @@ enum MailEvent: string
             self::RequestReminder => 'A request is still waiting for review (reminder)',
             self::GrantRequested => 'Someone asked for access to a connection I manage',
             self::GrantDecided => 'My access request was approved or rejected',
+            self::MigrationRunSubmitted => 'A migration run is waiting for my review',
+            self::MigrationRunDecided => 'My migration run was approved or rejected',
+            self::MigrationRunFinished => 'My migration run finished, failed or was stopped',
+            self::MigrationTargetLocked => 'A migration target was locked and needs a DBA',
         };
     }
 }

@@ -22,6 +22,13 @@ use App\Livewire\Audit\Index as AuditIndex;
 use App\Livewire\Connections\Index as ConnectionsIndex;
 use App\Livewire\Dashboard;
 use App\Livewire\Masking\Index as MaskingIndex;
+use App\Livewire\Migrations\MigrationEditor;
+use App\Livewire\Migrations\MigrationShow;
+use App\Livewire\Migrations\ProjectIndex as MigrationProjectIndex;
+use App\Livewire\Migrations\ProjectShow as MigrationProjectShow;
+use App\Livewire\Migrations\RunReview as MigrationRunReview;
+use App\Livewire\Migrations\RunShow as MigrationRunShow;
+use App\Livewire\Migrations\TargetResolve as MigrationTargetResolve;
 use App\Livewire\Profile;
 use App\Livewire\Requests\Index as RequestsIndex;
 use App\Livewire\Requests\Show as RequestsShow;
@@ -115,6 +122,13 @@ Route::middleware(['auth', '2fa.required'])->group(function () {
     // decides who may review.
     Route::get('/requests/{queryRequest}/override', ApprovalOverride::class)->name('requests.override');
 
+    // The same for a migration run (ADR-031): the review screen with the override
+    // reason form, where a chat Approve that would be an override lands.
+    Route::get('/migrations/runs/{run}/override', MigrationRunReview::class)
+        ->middleware('migrations.enabled')
+        ->whereNumber('run')
+        ->name('migrations.runs.override');
+
     Route::middleware('role:auditor')->group(function () {
         Route::get('/audit', AuditIndex::class)->name('audit.index');
         Route::get('/audit/export', AuditExportController::class)->name('audit.export');
@@ -135,6 +149,36 @@ Route::middleware(['auth', '2fa.required'])->group(function () {
         Route::get('/requests/{queryRequest}', RequestsShow::class)->name('requests.show');
         Route::get('/requests/{queryRequest}/download', ResultDownloadController::class)->name('requests.download');
     });
+
+    // Migration management (ADR-031). Off until QUERYPROXY_MIGRATIONS_ENABLED is set: the
+    // routes answer 404 then. The policies decide who sees and writes what inside.
+    Route::middleware(['migrations.enabled', 'role:dba,developer,auditor'])
+        ->prefix('migrations')
+        ->name('migrations.')
+        ->group(function () {
+            Route::get('/', MigrationProjectIndex::class)->name('index');
+            Route::get('/{project}', MigrationProjectShow::class)->whereNumber('project')->name('projects.show');
+            Route::get('/{project}/migrations/create', MigrationEditor::class)->whereNumber('project')->name('create');
+            Route::get('/{project}/migrations/{migration}', MigrationShow::class)
+                ->whereNumber(['project', 'migration'])
+                ->name('show');
+            Route::get('/{project}/migrations/{migration}/edit', MigrationEditor::class)
+                ->whereNumber(['project', 'migration'])
+                ->name('edit');
+            Route::get('/{project}/targets/{target}', MigrationTargetResolve::class)
+                ->whereNumber(['project', 'target'])
+                ->name('targets.resolve');
+        });
+
+    // Run pages are linked from notifications, so like the request page they are
+    // decided by the run's own team (MigrationRunPolicy), not by the current one.
+    Route::middleware('migrations.enabled')
+        ->prefix('migrations/runs')
+        ->name('migrations.runs.')
+        ->group(function () {
+            Route::get('/{run}', MigrationRunShow::class)->whereNumber('run')->name('show');
+            Route::get('/{run}/review', MigrationRunReview::class)->whereNumber('run')->name('review');
+        });
 
     // SCIM endpoint URL and tokens (ADR-026): system admins only.
     Route::get('/settings/scim', ScimSettings::class)->middleware('admin')->name('settings.scim');

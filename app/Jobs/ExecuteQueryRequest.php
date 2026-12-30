@@ -3,6 +3,7 @@
 namespace App\Jobs;
 
 use App\Enums\QueryRequestStatus;
+use App\Enums\StatementType;
 use App\Jobs\Middleware\LimitConnectionConcurrency;
 use App\Models\QueryRequest;
 use App\Services\Approvals\ApprovalNotifier;
@@ -10,14 +11,39 @@ use App\Services\Execution\BackendCanceller;
 use App\Services\Execution\QueryExecutor;
 use App\Services\Masking\ErrorMessageSanitizer;
 use App\Services\Metrics\MetricsRecorder;
+use App\Support\ProcessDeadline;
+use Illuminate\Contracts\Queue\Interruptible;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Queue\Jobs\SyncJob;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
-class ExecuteQueryRequest implements ShouldQueue
+/**
+ * Runs one approved request on its target.
+ *
+ * The job's timeout is enforced by Laravel's handler: it fails the request and
+ * ends the worker. That handler is PHP, so it cannot run while a call into the
+ * target (connecting, preparing the session, a statement, COMMIT, the next rows
+ * of a result) does not return, and a frozen target never returns it. Behind
+ * the handler stands ProcessDeadline::backstop(): a few seconds later the
+ * process is killed, the supervisor starts a new one, and the job stays
+ * reserved until `retry_after`, when it is failed for its spent attempt, never
+ * run again. On PID 1 of a container there is no backstop (ProcessDeadline).
+ */
+class ExecuteQueryRequest implements Interruptible, ShouldQueue
 {
     use Queueable;
+
+    /**
+     * Seconds past its timeout after which the process of a run that has not
+     * returned is killed. Less than what `retry_after` and the connection slot
+     * add to the timeout (30), so it is gone before either is given to another.
+     */
+    public const DEADLINE_GRACE = 5;
+
+    /** Added to the error of a write that is failed here, without the run having recorded an outcome. */
+    public const UNKNOWN_WRITE_NOTE = 'The outcome of this write was not recorded, so it may have been applied on the target database. Check the target before submitting it again.';
 
     public int $tries = 1;
 
@@ -39,7 +65,33 @@ class ExecuteQueryRequest implements ShouldQueue
             ApprovalNotifier::requestStarted($request);
         }
 
-        $executor->execute($request);
+        // Only a queue worker may be killed: a sync job runs in the process
+        // that dispatched it, a web request included.
+        if ($this->job === null || $this->job instanceof SyncJob) {
+            $executor->execute($request);
+
+            return;
+        }
+
+        if (getmypid() === 1) {
+            Log::warning('The query worker runs as process 1 of its container, where a run that hangs on a frozen target cannot be ended. Run it under an init process (docker run --init, `init: true` in Compose) or under supervisord.');
+        }
+
+        ProcessDeadline::backstop($this->timeout + self::DEADLINE_GRACE, fn () => $executor->execute($request));
+    }
+
+    /**
+     * The worker tells the running job about a signal before it acts on it. On
+     * SIGALRM, its own job timeout, the handler is running and takes over: it
+     * deletes the job and records the failure, and the backstop must not strike
+     * in between, or nothing would be left to settle the request. A stop signal
+     * (SIGTERM, SIGINT, SIGQUIT) leaves the job running, and its limit with it.
+     */
+    public function interrupted(int $signal): void
+    {
+        if ($signal === SIGALRM) {
+            ProcessDeadline::disarm();
+        }
     }
 
     /**
@@ -77,12 +129,21 @@ class ExecuteQueryRequest implements ShouldQueue
      *
      * The stored message goes through the same redact-and-mask path as
      * execute()'s own failures; the raw exception text only reaches the log.
-     * When the update wins, the statement still running on the target (if its
-     * session was recorded) is cancelled, and the failure is audited and the
-     * requester notified, exactly as execute() would have done.
+     * When the update wins, the failure is audited and the requester notified,
+     * exactly as execute() would have done, and the statement still running on
+     * the target (if its session was recorded) is cancelled.
+     *
+     * A write that is still running here, after the job's timeout or a lost
+     * worker, is said to be possibly applied: nobody recorded how it ended. A
+     * statement the target refused is recorded by execute() and never gets here.
      */
     public function failed(?Throwable $exception): void
     {
+        // Laravel's timeout handler calls this while the run is still on the
+        // stack: what follows must not be cut short by its backstop. The one
+        // call into the target below is bounded by itself (BackendCanceller).
+        ProcessDeadline::disarm();
+
         Log::error('Query job failed.', [
             'query_request_id' => $this->request->id,
             'exception' => $exception ? $exception::class : null,
@@ -96,6 +157,12 @@ class ExecuteQueryRequest implements ShouldQueue
         $session = QueryRequest::whereKey($this->request->id)
             ->where('status', QueryRequestStatus::Running)
             ->first(['id', 'connection_id', 'type', 'backend_pid', 'backend_session']);
+
+        // $session is read only while the request is running: a request that
+        // never started has sent nothing.
+        if ($session?->type === StatementType::Write) {
+            $message .= ' '.self::UNKNOWN_WRITE_NOTE;
+        }
 
         $updated = QueryRequest::whereKey($this->request->id)
             ->whereIn('status', [
@@ -114,11 +181,6 @@ class ExecuteQueryRequest implements ShouldQueue
             return;
         }
 
-        // The worker is gone (or about to be) but the statement may still be
-        // running on the target, holding locks and a connection slot until the
-        // database's own timeout. Cancel it the way a user's stop does.
-        $this->cancelOnTarget($session);
-
         try {
             $request = QueryRequest::findOrFail($this->request->id);
 
@@ -136,11 +198,18 @@ class ExecuteQueryRequest implements ShouldQueue
                 'exception' => $e::class,
             ]);
         }
+
+        // The worker is gone (or about to be) but the statement may still be
+        // running on the target, holding locks and a connection slot until the
+        // database's own timeout. Cancel it the way a user's stop does. Last:
+        // a target that does not answer takes seconds, and the record of the
+        // failure must not depend on this process lasting that long.
+        $this->cancelOnTarget($session);
     }
 
     /**
      * Best effort: ask the target to stop the statement of a run this job
-     * has just failed. Never throws; failed() must go on to audit and notify.
+     * has just failed. Never throws.
      */
     private function cancelOnTarget(?QueryRequest $session): void
     {

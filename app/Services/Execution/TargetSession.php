@@ -144,10 +144,28 @@ class TargetSession
         };
     }
 
-    public function applyLimits(DatabaseConnection $db, DbDriver $driver, bool $transactional, ?int $statementSeconds = null): void
+    /**
+     * Set the limits of a write run: those of limitStatements() and, on MySQL
+     * and MariaDB, the metadata lock timeout. A DDL statement on a table that
+     * another session is using waits for a metadata lock, which
+     * innodb_lock_wait_timeout (row locks) does not cover, and the server
+     * default of lock_wait_timeout is a day (MariaDB) or a year (MySQL). A
+     * read does not come through here, see beginReadOnly().
+     */
+    public function applyLimits(DatabaseConnection $db, DbDriver $driver, bool $transactional): void
     {
-        $statements = $this->limitStatements($driver, $transactional, $statementSeconds);
+        $statements = $this->limitStatements($driver, $transactional);
 
+        if (in_array($driver, [DbDriver::Mysql, DbDriver::Mariadb], true)) {
+            $statements[] = "SET SESSION lock_wait_timeout = {$this->lockTimeoutSeconds()}";
+        }
+
+        $this->sendLimitStatements($db, $statements);
+    }
+
+    /** @param  list<string>  $statements */
+    private function sendLimitStatements(DatabaseConnection $db, array $statements): void
+    {
         // Outside a transaction Laravel re-runs only the statement that hit a
         // lost connection, on the new session; the ones before it stay on the
         // old one. Whenever the PDO changed while the limits were being set,
@@ -166,6 +184,157 @@ class TargetSession
 
         if ($statements !== []) {
             throw new RuntimeException('The database connection kept dropping while the session timeouts were being set.');
+        }
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Migration sessions (ADR-031)
+    |--------------------------------------------------------------------------
+    | A migration runs on a session of its own with its own limits. These are
+    | new methods on purpose: the limits of a query run above are unchanged.
+    */
+
+    /** The PostgreSQL idle-in-transaction limit of a migration session, in seconds. */
+    public const MIGRATION_IDLE_TRANSACTION_SECONDS = 60;
+
+    /** How often PostgreSQL 14+ checks that the client of a long statement is still there, in milliseconds. */
+    private const CLIENT_CONNECTION_CHECK_MS = 10_000;
+
+    /** First PostgreSQL version (server_version_num) that has client_connection_check_interval. */
+    private const CLIENT_CONNECTION_CHECK_MIN_VERSION = 140000;
+
+    /** How long a migration statement waits for a table or metadata lock, in seconds. */
+    public function migrationLockTimeoutSeconds(): int
+    {
+        return max(1, (int) config('queryproxy.migrations.lock_timeout', ExecutionTimeout::LOCK_DEFAULT));
+    }
+
+    /**
+     * Statements that set the limits of a migration session.
+     *
+     * The statement timeout sits just under the migration's own timeout, so the
+     * database stops a runaway statement before the job is killed (pgsql and
+     * MariaDB; MySQL has no server-side limit for DDL or DML, the job timeout is
+     * its only bound). The lock timeouts are the real production protection: a
+     * waiting ALTER queues every later reader behind it. On MySQL and MariaDB
+     * that is lock_wait_timeout (metadata locks), which innodb_lock_wait_timeout
+     * (row locks) does not cover.
+     *
+     * With $transactional the pgsql settings are SET LOCAL, so they must be sent
+     * after BEGIN; otherwise they are session-level (a statement that cannot run
+     * in a transaction block, such as CREATE INDEX CONCURRENTLY). A migration may
+     * change them itself afterwards; that is allowed (ADR-031).
+     *
+     * @return list<string>
+     */
+    public function migrationLimitStatements(DbDriver $driver, bool $transactional, int $timeoutSeconds): array
+    {
+        $statementSeconds = max(1, $timeoutSeconds - self::STATEMENT_TIMEOUT_MARGIN);
+        $statementMs = $statementSeconds * 1000;
+        $lockSeconds = $this->migrationLockTimeoutSeconds();
+        $lockMs = $lockSeconds * 1000;
+        $idleMs = self::MIGRATION_IDLE_TRANSACTION_SECONDS * 1000;
+
+        return match ($driver) {
+            DbDriver::Pgsql => $transactional
+                ? [
+                    "SET LOCAL statement_timeout = {$statementMs}",
+                    "SET LOCAL lock_timeout = {$lockMs}",
+                    "SET LOCAL idle_in_transaction_session_timeout = {$idleMs}",
+                ]
+                : [
+                    "SET statement_timeout = {$statementMs}",
+                    "SET lock_timeout = {$lockMs}",
+                ],
+            DbDriver::Mysql => [
+                "SET SESSION lock_wait_timeout = {$lockSeconds}",
+                "SET SESSION innodb_lock_wait_timeout = {$lockSeconds}",
+            ],
+            DbDriver::Mariadb => [
+                "SET SESSION max_statement_time = {$statementSeconds}",
+                "SET SESSION lock_wait_timeout = {$lockSeconds}",
+                "SET SESSION innodb_lock_wait_timeout = {$lockSeconds}",
+            ],
+            default => [],
+        };
+    }
+
+    /**
+     * Send the migration limits. The caller has already forbidden reconnecting,
+     * so a dropped connection surfaces as an error instead of the limits being
+     * set again on a new session.
+     */
+    public function applyMigrationLimits(DatabaseConnection $db, DbDriver $driver, bool $transactional, int $timeoutSeconds): void
+    {
+        foreach ($this->migrationLimitStatements($driver, $transactional, $timeoutSeconds) as $statement) {
+            $db->unprepared($statement);
+        }
+    }
+
+    /**
+     * PostgreSQL 14+: let the server notice that the client of a long statement
+     * is gone and stop the statement (and its transaction) within seconds,
+     * instead of running it to the end for nobody. Session-level and sent before
+     * BEGIN: on an older server, or where the setting is locked (managed
+     * services), the failed SET would abort the transaction. Returns whether the
+     * setting is in place; false is not an error, the reaper cleans up instead.
+     */
+    public function enableClientConnectionCheck(DatabaseConnection $db, int $serverVersionNum): bool
+    {
+        if ($serverVersionNum < self::CLIENT_CONNECTION_CHECK_MIN_VERSION) {
+            return false;
+        }
+
+        try {
+            $db->unprepared('SET client_connection_check_interval = '.self::CLIENT_CONNECTION_CHECK_MS);
+
+            return true;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /**
+     * Refuse to migrate on a MySQL / MariaDB session that cannot be vouched for:
+     * a sql_mode that changes how quotes and backslashes are read (the guard read
+     * the script with the default mode, ADR-012), or a default database that is
+     * the server's own `mysql` schema (a bare table name would resolve in it).
+     * Other drivers have neither and pass.
+     *
+     * @throws RuntimeException
+     */
+    public function assertMigrationSessionSafe(DatabaseConnection $db, DbDriver $driver): void
+    {
+        if (! in_array($driver, [DbDriver::Mysql, DbDriver::Mariadb], true)) {
+            return;
+        }
+
+        $flags = array_map(
+            fn (string $flag) => strtoupper(trim($flag)),
+            explode(',', (string) $db->scalar('SELECT @@SESSION.sql_mode')),
+        );
+        $found = array_values(array_intersect(['NO_BACKSLASH_ESCAPES', 'ANSI_QUOTES'], $flags));
+
+        if ($found !== []) {
+            throw new RuntimeException(sprintf(
+                'Refusing to migrate: the %s session sql_mode includes %s, which changes how quotes and backslashes are read, '.
+                'so QueryProxy cannot vouch that the SQL it checked is the SQL the server would run. '.
+                'Find what sets it on the session, remove it, and retry.',
+                $driver->label(),
+                implode(' and ', $found),
+            ));
+        }
+
+        $database = $db->scalar('SELECT DATABASE()');
+
+        if (is_string($database) && strtolower($database) === 'mysql') {
+            throw new RuntimeException(sprintf(
+                'Refusing to migrate: the default database of the %s connection is the server\'s system schema, '.
+                'so a table name without a schema would resolve inside it. '.
+                'Change the connection\'s default database to the application database and retry.',
+                $driver->label(),
+            ));
         }
     }
 
@@ -200,13 +369,13 @@ class TargetSession
                 }
 
                 $db->unprepared('SET TRANSACTION READ ONLY');
-                $this->applyLimits($db, $driver, true, $statementSeconds);
+                $this->sendLimitStatements($db, $this->limitStatements($driver, true, $statementSeconds));
 
                 break;
 
             case DbDriver::Mysql:
             case DbDriver::Mariadb:
-                $this->applyLimits($db, $driver, false, $statementSeconds);
+                $this->sendLimitStatements($db, $this->limitStatements($driver, false, $statementSeconds));
 
                 // Session-wide, not "SET TRANSACTION READ ONLY": that form
                 // covers only the next transaction, and MySQL ends the open
@@ -233,14 +402,14 @@ class TargetSession
                 break;
 
             case DbDriver::Sqlite:
-                $this->applyLimits($db, $driver, false, $statementSeconds);
+                $this->sendLimitStatements($db, $this->limitStatements($driver, false, $statementSeconds));
                 $db->unprepared('PRAGMA query_only = ON');
 
                 break;
 
             case DbDriver::Sqlsrv:
                 // No engine-level read-only mode; the read user is the protection.
-                $this->applyLimits($db, $driver, false, $statementSeconds);
+                $this->sendLimitStatements($db, $this->limitStatements($driver, false, $statementSeconds));
 
                 // The query timeout is a driver attribute fixed when the
                 // connection opened, so a shorter one is set on the open PDO.

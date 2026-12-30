@@ -86,7 +86,7 @@ COPY docker/supervisord.conf /etc/supervisord.conf
 COPY docker/php.ini /usr/local/etc/php/conf.d/queryproxy.ini
 
 RUN composer dump-autoload --optimize --no-dev \
-    && chmod +x docker/entrypoint.sh \
+    && chmod +x docker/entrypoint.sh docker/healthcheck.sh \
     && mkdir -p storage/app/private database \
     && ln -sfn ../storage/app/public public/storage \
     && ln -sf /dev/stdout /var/log/nginx/access.log \
@@ -102,12 +102,14 @@ LABEL org.opencontainers.image.title="QueryProxy" \
 # Safe-by-default even for a bare `docker run` without compose overrides.
 # The single container runs the whole stack: web tier, queue worker (approved
 # queries execute there) and scheduler (result retention pruning). Set the
-# RUN_ flags to false when those run as separate containers instead.
+# RUN_ flags to false when those run as separate containers instead. The
+# migration worker (ADR-007 Amendment) also needs QUERYPROXY_MIGRATIONS_ENABLED.
 ENV APP_ENV=production \
     APP_DEBUG=false \
     LOG_LEVEL=info \
     QUERYPROXY_RUN_WORKER=true \
     QUERYPROXY_RUN_SCHEDULER=true \
+    QUERYPROXY_RUN_MIGRATION_WORKER=true \
     QUERYPROXY_WORKER_PROCESSES=1
 
 # Database, generated APP_KEY and result files all live here, so persistence is
@@ -121,7 +123,7 @@ USER www-data
 EXPOSE 7432
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=60s --retries=5 \
-    CMD curl -fsS http://localhost:7432/up || exit 1
+    CMD /var/www/html/docker/healthcheck.sh || exit 1
 
 ENTRYPOINT ["docker/entrypoint.sh"]
 CMD ["supervisord", "-c", "/etc/supervisord.conf"]

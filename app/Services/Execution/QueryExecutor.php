@@ -82,20 +82,33 @@ class QueryExecutor
 
         $connection = $request->connection;
 
-        // The immutable log records the SQL that actually runs: query_requests
-        // rows are mutable and cascade-deletable, the audit trail is not.
-        audit()->record('request.execution_started', actor: $request->reviewer, request: $request, sql: $request->sql_prepared);
-
         $start = hrtime(true);
         $settled = false;
         $owned = false;
+        $refusedByGuard = false;
 
         try {
-            // Inside the try: resolving an external secret reference (ADR-028)
-            // can fail, and that has to end the request as failed.
-            $connectionName = $this->factory->configure($connection);
+            // The immutable log records the SQL that actually runs: query_requests
+            // rows are mutable and cascade-deletable, the audit trail is not.
+            // Inside the try: a run that cannot be recorded sends nothing, and is
+            // failed here rather than by the job, which could not tell that.
+            audit()->record('request.execution_started', actor: $request->reviewer, request: $request, sql: $request->sql_prepared);
 
-            $this->assertDefaultQuoting($connection, $connectionName);
+            // The duration is the run's own, without the time the record took.
+            $start = hrtime(true);
+
+            // The guard ran when the request was submitted, possibly by an
+            // older release: judge every request again, reads and writes,
+            // before anything is sent to the target. This comes before the SQL
+            // is split, so that text the splitter would not take is still
+            // recorded as a refusal of the guard.
+            $refusal = $this->currentGuardRefusal($request);
+
+            if ($refusal !== null) {
+                $refusedByGuard = true;
+
+                throw $refusal;
+            }
 
             $statements = $this->inspector->splitStatements($request->sql_prepared);
 
@@ -104,6 +117,12 @@ class QueryExecutor
             }
 
             $isRead = $request->type === StatementType::Read && count($statements) === 1;
+
+            // Inside the try: resolving an external secret reference (ADR-028)
+            // can fail, and that has to end the request as failed.
+            $connectionName = $this->factory->configure($connection);
+
+            $this->assertDefaultQuoting($connection, $connectionName);
 
             if (! $isRead) {
                 $this->assertWritableDefaultDatabase($connection, $connectionName);
@@ -213,8 +232,8 @@ class QueryExecutor
 
             audit()->record('request.execution_failed', actor: $request->reviewer, request: $request, metadata: array_filter([
                 'error' => $safeMessage,
-                // The label and the statement disagreed: not the database's refusal.
-                'refused_by' => $e instanceof MislabelledReadException ? 'guard' : null,
+                // QueryProxy refused to send the SQL: not the database's refusal.
+                'refused_by' => $refusedByGuard ? 'guard' : null,
             ], fn ($value) => $value !== null));
         } finally {
             $this->factory->purge($connection);
@@ -319,6 +338,73 @@ class QueryExecutor
     }
 
     /**
+     * Why the current guard will not run this approved request, or null when it
+     * reads the SQL the way it was approved: accepted under the request rules,
+     * with the same type, the same DDL flag and no more statements than the
+     * approver saw. The stored SQL is only judged here, never rewritten: a
+     * LIMIT the guard added at submission is part of it and passes as written.
+     *
+     * A request labelled "read" whose SQL now reads as a write is reported as
+     * that, whatever else the guard holds against it.
+     */
+    private function currentGuardRefusal(QueryRequest $request): ?RuntimeException
+    {
+        $sql = (string) $request->sql_prepared;
+
+        // Submission strips BEGIN / COMMIT from the stored SQL; put them back
+        // around an atomic request. The ";" before COMMIT has its own line so
+        // that a trailing line comment cannot swallow it.
+        if ($request->is_transaction || $request->statement_count > 1) {
+            $sql = "BEGIN;\n{$sql}\n;\nCOMMIT";
+        }
+
+        $inspection = $this->inspector->inspect($sql, $request->connection->driver);
+        $count = count($inspection->statements);
+
+        if ($request->type === StatementType::Read && $inspection->type() === StatementType::Write) {
+            return new MislabelledReadException;
+        }
+
+        $violations = $inspection->violations;
+
+        // A refused SQL Server batch is reported by quoting the token the guard
+        // stopped at, which may be a string literal or a name out of the SQL.
+        // The message is stored and shown to people who may not see either.
+        // Only these two messages carry a token; any other quoted text is the
+        // guard's own advice and has to stay readable.
+        if ($request->connection->driver === DbDriver::Sqlsrv) {
+            $violations = preg_replace(
+                '/(?<=expects a statement before )".*"(?= and cannot tell)|".*"(?= is not a statement QueryProxy knows)/s',
+                '?',
+                $violations,
+            );
+        }
+
+        $reason = match (true) {
+            ! $inspection->passes() => implode(' ', $violations),
+            $inspection->type() !== $request->type => sprintf(
+                'It was approved as a %s request, but the SQL now reads as a %s request.',
+                $request->type->value,
+                $inspection->type()->value,
+            ),
+            $inspection->hasDdl() !== $request->is_ddl => $request->is_ddl
+                ? 'It was approved as changing the schema (DDL), but the SQL now reads as not doing so.'
+                : 'It was approved as not changing the schema, but the SQL now reads as doing so (DDL).',
+            $count > $request->statement_count => sprintf(
+                'The number of statements approved was %d, but the SQL now reads as %d.',
+                $request->statement_count,
+                $count,
+            ),
+            default => null,
+        };
+
+        return $reason === null ? null : new RuntimeException(
+            'The current SQL guard refuses this approved request, so nothing was sent to the database. '.
+            "Reason: {$reason} Submit the request again so that it is checked and approved under the current rules.",
+        );
+    }
+
+    /**
      * Refuse to run on a MySQL / MariaDB session whose sql_mode changes how
      * quotes and backslashes are read. The session's mode is read on the very
      * connection the request then runs on; it is never changed here. The
@@ -400,14 +486,6 @@ class QueryExecutor
      */
     private function executeRead(QueryRequest $request, string $connectionName, string $sql): array
     {
-        // The request's type was decided when it was submitted and is only a
-        // label by now. Judge the statement that is about to run once more,
-        // so a write that was mislabelled as a read (or a parser gap that
-        // let one through) never reaches the server through the read path.
-        if ($this->inspector->inspect($sql, $request->connection->driver)->type() === StatementType::Write) {
-            throw new MislabelledReadException;
-        }
-
         $disk = $this->resultDisk();
         $path = sprintf('results/%d/%d.ndjson', $request->team_id, $request->id);
         $rules = $this->masker->rulesFor($request->connection);

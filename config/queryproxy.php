@@ -47,7 +47,8 @@ return [
     |
     | Seconds a statement waits for a lock on the target database before the
     | database gives up (pgsql lock_timeout, mysql / mariadb
-    | innodb_lock_wait_timeout, sqlsrv LOCK_TIMEOUT, sqlite busy timeout).
+    | innodb_lock_wait_timeout and, for write requests, lock_wait_timeout for
+    | metadata locks, sqlsrv LOCK_TIMEOUT, sqlite busy timeout).
     | Digits only, 1 to 3600; anything else falls back to 5 (see ExecutionTimeout).
     | The statement timeout itself is derived from the execution timeout
     | above, minus a margin, so the database stops before the job does.
@@ -327,6 +328,29 @@ return [
         'enabled' => filter_var(env('QUERYPROXY_SCIM_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
 
         'rate_limit_per_minute' => max(1, (int) env('QUERYPROXY_SCIM_RATE_LIMIT', 300)),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Migration management (ADR-031)
+    |--------------------------------------------------------------------------
+    | Off by default: while `enabled` is false the migration pages, the API
+    | endpoints and the commands behave as if the feature did not exist.
+    |
+    | `timeout` is the ceiling, in seconds, for one migration (default 3600,
+    | at most 86400); a migration may carry a shorter timeout of its own. The
+    | `migrations` queue connection derives its timings from it, not from
+    | `execution_timeout`. `lock_timeout` is how long a migration statement
+    | waits for a table or metadata lock on the target before it fails (default
+    | 5, at most 3600). Both follow the digits-only rule of ExecutionTimeout.
+    */
+
+    'migrations' => [
+        'enabled' => filter_var(env('QUERYPROXY_MIGRATIONS_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+
+        'timeout' => ExecutionTimeout::resolveMigration(env('QUERYPROXY_MIGRATION_TIMEOUT', '3600')),
+
+        'lock_timeout' => ExecutionTimeout::resolveLock(env('QUERYPROXY_MIGRATION_LOCK_TIMEOUT', '5')),
     ],
 
     /*

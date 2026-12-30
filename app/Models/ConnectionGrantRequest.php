@@ -23,6 +23,10 @@ class ConnectionGrantRequest extends Model
     protected function casts(): array
     {
         return [
+            'team_id' => 'integer',
+            'connection_id' => 'integer',
+            'user_id' => 'integer',
+            'decided_by' => 'integer',
             'access_level' => GrantAccessLevel::class,
             'status' => GrantRequestStatus::class,
             'duration_minutes' => 'integer',

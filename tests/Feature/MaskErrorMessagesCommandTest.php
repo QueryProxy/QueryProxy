@@ -3,6 +3,7 @@
 use App\Enums\QueryRequestStatus;
 use App\Models\AuditLog;
 use App\Models\Connection;
+use App\Models\MaskingRule;
 use App\Models\QueryRequest;
 use App\Models\Team;
 use App\Notifications\QueryRequestFinished;
@@ -227,3 +228,26 @@ test('a failure notification of a connection whose rules cannot be read is skipp
     expect($notification->fresh()->data['message'])->toContain('bob@x.io')
         ->and(AuditLog::where('action', 'error_messages.masked')->sole()->metadata['notifications_skipped'])->toBe(1);
 });
+
+test('a real run cuts the statement out of messages stored with it', function () {
+    $connection = Connection::factory()->create();
+    $request = failedRequest($connection, "SQLSTATE[23000]: Integrity constraint violation: 19 UNIQUE constraint failed: t.id (Connection: x, Database: d, SQL: insert into t values (1, 'orchid-lantern'))");
+
+    $this->artisan('queryproxy:mask-error-messages')->assertSuccessful();
+
+    expect($request->fresh()->error_message)->toBe('SQLSTATE[23000]: Integrity constraint violation: 19 UNIQUE constraint failed: t.id');
+});
+
+test('the backfill applies a column rule whose column only the stored statement names', function (string $column) {
+    $team = Team::factory()->create();
+    MaskingRule::create(['team_id' => $team->id, 'name' => 'Salaries', 'match_type' => 'column', 'pattern' => 'salary', 'strategy' => 'full']);
+    $request = failedRequest(
+        Connection::factory()->create(['team_id' => $team->id]),
+        "SQLSTATE[23000]: 1062 Duplicate entry 'AB-7731' for key 'people.uq_1' (Connection: x, Database: d, SQL: update people set {$column} = 'AB-7731')",
+    );
+
+    $this->artisan('queryproxy:mask-error-messages')->assertSuccessful();
+    $this->artisan('queryproxy:mask-error-messages')->expectsOutputToContain('0 of 1')->assertSuccessful();
+
+    expect($request->fresh()->error_message)->toBe("SQLSTATE[23000]: 1062 Duplicate entry '*****' for key 'people.uq_1'");
+})->with(['account_token', 'salary']);

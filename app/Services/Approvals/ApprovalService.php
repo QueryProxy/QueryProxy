@@ -3,6 +3,7 @@
 namespace App\Services\Approvals;
 
 use App\Enums\QueryRequestStatus;
+use App\Enums\StatementType;
 use App\Jobs\ExecuteQueryRequest;
 use App\Models\QueryRequest;
 use App\Models\User;
@@ -18,7 +19,10 @@ use Illuminate\Validation\ValidationException;
  */
 class ApprovalService
 {
-    public const MAX_REASON_LENGTH = 1000;
+    public const MAX_REASON_LENGTH = DecisionRules::MAX_REASON_LENGTH;
+
+    /** Kept on a stopped write whose statement the database was not told to cancel. */
+    public const UNDELIVERED_STOP_NOTE = 'The stop signal was not delivered to the target database, so the statement may have kept running. '.ExecuteQueryRequest::UNKNOWN_WRITE_NOTE;
 
     /**
      * An approval is an override when the reviewer is not a DBA of the request's
@@ -26,7 +30,7 @@ class ApprovalService
      */
     public function isOverride(QueryRequest $request, User $reviewer): bool
     {
-        return ! $reviewer->isDbaIn($request->team) || $request->user_id === $reviewer->id;
+        return DecisionRules::isOverride($request->team, $request->user_id, $reviewer);
     }
 
     /**
@@ -40,21 +44,7 @@ class ApprovalService
         Gate::forUser($reviewer)->authorize('review', $request);
 
         $isOverride = $this->isOverride($request, $reviewer);
-        $reason = trim((string) $reason);
-
-        if ($isOverride) {
-            if ($reason === '') {
-                throw ValidationException::withMessages([
-                    'reason' => 'An override needs a reason.',
-                ]);
-            }
-
-            if (mb_strlen($reason) > self::MAX_REASON_LENGTH) {
-                throw ValidationException::withMessages([
-                    'reason' => 'The reason may not be longer than '.self::MAX_REASON_LENGTH.' characters.',
-                ]);
-            }
-        }
+        $reason = DecisionRules::approvalReason($isOverride, $reason);
 
         // Conditional update so two concurrent approvals (e.g. web + a stale
         // Slack button) can never both claim the request and dispatch it twice.
@@ -68,7 +58,7 @@ class ApprovalService
             ]);
 
         if ($claimed === 0) {
-            throw new AuthorizationException('This request has already been decided.');
+            throw DecisionRules::alreadyDecided();
         }
 
         $request->refresh();
@@ -106,7 +96,7 @@ class ApprovalService
             ]);
 
         if ($claimed === 0) {
-            throw new AuthorizationException('This request has already been decided.');
+            throw DecisionRules::alreadyDecided();
         }
 
         $request->refresh();
@@ -130,7 +120,7 @@ class ApprovalService
             ->update(['status' => QueryRequestStatus::Cancelled]);
 
         if ($claimed === 0) {
-            throw new AuthorizationException('This request has already been decided.');
+            throw DecisionRules::alreadyDecided();
         }
 
         $request->refresh();
@@ -161,7 +151,12 @@ class ApprovalService
      * The requester is notified when somebody else stopped the run.
      *
      * Not delivering the signal does not undo the stop: the statement then ends
-     * on its own, at the latest at the database-side statement timeout.
+     * on its own. The database-side statement timeout bounds that wait, except
+     * for a write on MySQL, which has no time limit there (TargetSession). A
+     * write may be applied by then, so the request says so for good
+     * (UNDELIVERED_STOP_NOTE). The note goes in with the claim and comes out
+     * once the signal is accepted: a process lost while it waits for a silent
+     * target leaves the warning, not a clean "cancelled".
      *
      * @return bool whether the database accepted the cancel signal
      *
@@ -173,6 +168,7 @@ class ApprovalService
 
         $pid = (int) $request->backend_pid;
         $token = $request->backend_session;
+        $isWrite = $request->type === StatementType::Write;
 
         $claimed = QueryRequest::whereKey($request->id)
             ->where('status', QueryRequestStatus::Running)
@@ -182,6 +178,7 @@ class ApprovalService
                 'status' => QueryRequestStatus::Cancelled,
                 'backend_pid' => null,
                 'backend_session' => null,
+                ...($isWrite ? ['error_message' => self::UNDELIVERED_STOP_NOTE] : []),
             ]);
 
         if ($claimed === 0) {
@@ -191,6 +188,14 @@ class ApprovalService
         $request->refresh();
 
         $signalled = app(BackendCanceller::class)->cancel($request->connection, $pid, $token, $request->runsAsReader());
+
+        if ($isWrite && $signalled) {
+            QueryRequest::whereKey($request->id)
+                ->where('status', QueryRequestStatus::Cancelled)
+                ->update(['error_message' => null]);
+
+            $request->refresh();
+        }
 
         audit()->record('execution.cancelled', actor: $user, request: $request, metadata: array_filter([
             'signalled' => $signalled,

@@ -2,6 +2,10 @@
 
 namespace App\Services\Metrics;
 
+use App\Enums\MigrationStepStatus;
+use App\Enums\MigrationTargetState;
+use App\Models\MigrationStep;
+use App\Models\MigrationTarget;
 use App\Models\QueryRequest;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
@@ -136,6 +140,10 @@ class MetricsExporter
                 Metric::RequestsPending => [[[], QueryRequest::pending()->count()]],
                 Metric::QueueDepth => $this->queueDepths(),
                 Metric::FailedJobs => $this->failedJobs(),
+                Metric::MigrationTargetsLocked => [[[], MigrationTarget::query()->where('state', MigrationTargetState::Locked->value)->count()]],
+                Metric::MigrationRunning => [[[], MigrationStep::query()
+                    ->whereIn('status', [MigrationStepStatus::Running->value, MigrationStepStatus::Committing->value])
+                    ->count()]],
                 default => [],
             };
         } catch (Throwable) {

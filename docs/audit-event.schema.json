@@ -118,7 +118,33 @@
                 "execution.late_completion",
                 "execution.cancelled",
                 "result.downloaded",
-                "schema.read"
+                "schema.read",
+                "migration_project.created",
+                "migration_project.updated",
+                "migration_target.added",
+                "migration_target.removed",
+                "migration.draft_created",
+                "migration.draft_updated",
+                "migration.published",
+                "migration.withdrawn",
+                "migration.baselined",
+                "migration_run.requested",
+                "migration_run.approved",
+                "migration_run.rejected",
+                "migration_run.cancelled",
+                "migration_run.started",
+                "migration_run.step_applied",
+                "migration_run.step_failed",
+                "migration_target.locked",
+                "migration_run.step_unknown",
+                "migration_run.step_verified",
+                "migration.late_completion",
+                "migration_run.stop_requested",
+                "migration_run.stop_signalled",
+                "migration_run.stopped",
+                "migration_run.step_resolved",
+                "migration_target.unlocked",
+                "migration_run.retried"
             ]
         },
         "category": {
@@ -143,7 +169,11 @@
                 "request",
                 "execution",
                 "result",
-                "schema"
+                "schema",
+                "migration_project",
+                "migration_target",
+                "migration",
+                "migration_run"
             ]
         },
         "actor": {

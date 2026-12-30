@@ -168,6 +168,16 @@ entrypoint (`docker/secret-files.sh`) reads them, so the values never appear in 
 spec. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` have no `_FILE` form and stay environment variables; avoid them
 with IRSA / Workload Identity (`results.s3.useSecretCredentials=false`, annotate the ServiceAccount).
 
+## Migration management
+
+QueryProxy's migration management (versioned SQL applied to target databases, not the app's own schema) is off by
+default. `--set config.migrationsEnabled=true` turns it on. With an external database the chart then adds a
+`migration-worker` Deployment (one replica, `Recreate`); with SQLite the all-in-one pod runs the worker.
+`config.migrationTimeout` (default `3600`, at most `86400`) is the longest one migration may run; set
+`QUERYPROXY_MIGRATION_LOCK_TIMEOUT` through `config.extraEnv`. The migration worker does **not** wait for a running
+migration when its pod stops: a rollout, node drain or eviction interrupts it, and the target stays locked until a
+DBA resolves it. See the [migrations guide](https://queryproxy.com/docs/migrations/).
+
 ## Migrations
 
 With an external database the migration Job (`migration.enabled`, default true) runs before every install and upgrade,
@@ -256,6 +266,8 @@ Scale-down is deliberately slow (600 s stabilization, one pod per 120 s): stoppi
 | `config.trustedProxies`, `config.trustedHosts`   | empty                   | `TRUSTED_PROXIES` (never `*`), extra hostnames               |
 | `config.executionTimeout`                        | `300`                   | Seconds per query; drives worker timeouts                    |
 | `config.workerProcesses`                         | `1`                     | `queue:work` processes per worker pod                        |
+| `config.migrationsEnabled`, `config.migrationTimeout` | `false`, `3600`    | Migration management, see above                              |
+| `migrationWorker.*`                              | see file                | Grace period (30s), resources, scheduling of the migration worker |
 | `config.extraEnv`, `config.extraEnvFrom`         | empty                   | Any other variable from `.env.example`                       |
 | `database.*`                                     | `sqlite`                | Connection, host, port, name, username, `sslMode`            |
 | `redis.*`                                        | off                     | Optional Redis for cache, queue and sessions                 |

@@ -359,6 +359,105 @@
         }
       ],
       "description": "A steady climb means more workers than connection slots; see QUERYPROXY_CONNECTION_SLOTS."
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Migration runs ended by status (per hour)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 29
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (status) (increase(queryproxy_migration_runs_total[1h]))",
+          "legendFormat": "{{status}}"
+        }
+      ],
+      "description": "Migration runs that reached a final status."
+    },
+    {
+      "id": 12,
+      "type": "stat",
+      "title": "Migrations running",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 12,
+        "x": 0,
+        "y": 37
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "queryproxy_migration_running",
+          "legendFormat": "running"
+        }
+      ],
+      "description": "Restarting QueryProxy or its migration worker interrupts a running migration."
+    },
+    {
+      "id": 13,
+      "type": "stat",
+      "title": "Locked migration targets",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 12,
+        "x": 12,
+        "y": 37
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "queryproxy_migration_targets_locked",
+          "legendFormat": "locked"
+        }
+      ],
+      "description": "Targets a failed or interrupted migration locked; a DBA has to resolve them."
     }
   ]
 }

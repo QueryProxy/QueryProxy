@@ -6,6 +6,10 @@
 #   worker     executes approved queries (queue)     QUERYPROXY_RUN_WORKER=true   RUN_SCHEDULER=false
 #   scheduler  result retention, reminders           QUERYPROXY_RUN_WORKER=false  RUN_SCHEDULER=true
 #
+# plus a fourth, migration-worker, when config.migrationsEnabled=true
+# (ADR-007 Amendment, 2026-11-29): QUERYPROXY_RUN_MIGRATION_WORKER=true, the
+# others false.
+#
 # The defaults below describe the simplest installation: SQLite on one volume.
 # Exception to the role split (ADR-007 Amendment, 2026-10-26, "Exception for
 # SQLite", user decision 2026-10-31): a SQLite file cannot be shared between
@@ -55,6 +59,14 @@ config:
   executionTimeout: 300
   # Queue worker processes inside each worker pod.
   workerProcesses: 1
+  # Migration management (ADR-031). Off by default. When on, SQLite mode runs a
+  # `migrations` queue worker inside the all-in-one pod; with an external
+  # database the chart adds a migration-worker Deployment (migrationWorker below).
+  migrationsEnabled: false
+  # Ceiling, in seconds, for one migration (at most 86400). The worker's
+  # --timeout (+ 10) and the `migrations` queue's retry_after (+ 30) derive
+  # from it, not from executionTimeout.
+  migrationTimeout: 3600
   resultTtlDays: 30
   # Any other environment variable from .env.example (QUERYPROXY_*, TRUSTED_*,
   # MAIL_*, QUERYPROXY_SIEM_*, ...). Plain values only; secrets go through
@@ -263,6 +275,26 @@ worker:
   tolerations: []
   affinity: {}
   topologySpreadConstraints: []
+  extraEnv: {}
+
+# Executes migration runs (ADR-031). Rendered only with config.migrationsEnabled
+# and an external application database; with SQLite the all-in-one pod runs the
+# worker. Always exactly one replica, Recreate strategy. Unlike the query worker
+# it does not wait for a running migration on shutdown: a restart interrupts it
+# after this grace period and the interruption is classified afterwards.
+migrationWorker:
+  terminationGracePeriodSeconds: 30
+  resources:
+    requests:
+      cpu: 50m
+      memory: 192Mi
+    limits:
+      memory: 384Mi
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
   extraEnv: {}
 
 # Always exactly one replica, Recreate strategy: two schedulers would run every

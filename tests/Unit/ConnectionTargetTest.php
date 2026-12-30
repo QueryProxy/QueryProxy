@@ -40,6 +40,17 @@ test('a host on the denylist is rejected', function () {
     expect($factory->targetViolations($connection))->not->toBeEmpty();
 });
 
+test('a host that holds the user name or the password is redacted as a whole', function (string $username, string $password) {
+    $connection = new Connection(['host' => 'qa-qp-frz', 'database' => 'ledger', 'username' => $username, 'password' => $password]);
+
+    $redacted = app(DynamicConnectionFactory::class)->redactError('could not connect to server at "qa-qp-frz" as '.$username, $connection);
+
+    expect($redacted)->toBe('could not connect to server at "[redacted]" as [redacted]');
+})->with([
+    'the password' => ['billing', 'qa'],
+    'the user name' => ['qp', 'long-secret'],
+]);
+
 test('driver errors are redacted of host, username and database', function () {
     $factory = app(DynamicConnectionFactory::class);
 

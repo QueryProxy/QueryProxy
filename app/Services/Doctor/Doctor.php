@@ -12,6 +12,7 @@ use App\Services\Doctor\Checks\DatabaseCheck;
 use App\Services\Doctor\Checks\FailedJobsCheck;
 use App\Services\Doctor\Checks\MaskingCoverageCheck;
 use App\Services\Doctor\Checks\MetricsCheck;
+use App\Services\Doctor\Checks\MigrationWorkerCheck;
 use App\Services\Doctor\Checks\QueueTimingCheck;
 use App\Services\Doctor\Checks\ResultDiskCheck;
 use App\Services\Doctor\Checks\SchedulerCheck;
@@ -49,6 +50,7 @@ class Doctor
             new QueueTimingCheck,
             new WorkerCheck,
             new SchedulerCheck,
+            new MigrationWorkerCheck,
             new FailedJobsCheck,
             new StoragePermissionsCheck,
             new ResultDiskCheck,

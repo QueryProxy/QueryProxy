@@ -1,10 +1,12 @@
 <?php
 
+use App\Enums\MigrationRunStatus;
 use App\Enums\QueryRequestStatus;
 use App\Models\ChatApprovalToken;
 use App\Models\ChatIdentity;
 use App\Models\ChatIntegration;
 use App\Models\Connection;
+use App\Models\MigrationRun;
 use App\Models\QueryRequest;
 use App\Models\Team;
 use App\Models\User;
@@ -13,6 +15,7 @@ use App\Services\Chat\ChatNotifier;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Notification;
+use Tests\Support\MigrationRunWorld;
 
 /**
  * Team with a DBA, a team admin, a developer, Slack + Teams (Workflows)
@@ -325,6 +328,85 @@ test('an expired teams token on a pending request gets a pointer to the newer me
     expect($response->json('message'))->toContain('this button has expired')
         ->and($request->fresh()->status)->toBe(QueryRequestStatus::Pending);
 });
+
+/**
+ * A pending migration run whose team has Slack and Teams integrations, with the
+ * tokens its submit message would have issued.
+ *
+ * @return array{0: MigrationRunWorld, 1: MigrationRun}
+ */
+function remindRunSetup(): array
+{
+    config(['queryproxy.migrations.enabled' => true]);
+    $world = MigrationRunWorld::make(1);
+
+    foreach (['slack' => 'https://hooks.slack.com/services/T000/B000/XXX', 'teams' => 'https://outlook.office.com/webhook/xxx'] as $provider => $url) {
+        ChatIntegration::create([
+            'team_id' => $world->team->id,
+            'provider' => $provider,
+            'webhook_url' => $url,
+            'signing_secret' => "{$provider}-secret",
+            'enabled' => true,
+        ]);
+    }
+
+    $run = $world->pendingRun();
+    ChatApprovalToken::issueFor($run);
+    ChatApprovalToken::issueFor($run);
+
+    return [$world, $run];
+}
+
+test('a pending run with no live chat token gets a renewed card, at most daily', function () {
+    Http::fake();
+    Notification::fake();
+    config(['queryproxy.pending_remind_after_hours' => 0]);
+    [, $run] = remindRunSetup();
+
+    $this->travel(10)->hours();
+    $this->artisan('requests:remind')->assertSuccessful();
+    Http::assertNothingSent();
+
+    $this->travel(15)->hours();
+    $this->artisan('requests:remind')->assertSuccessful();
+
+    Http::assertSentCount(2);
+    Http::assertSent(fn ($sent) => str_contains($sent->body(), 'have expired') && str_contains($sent->body(), "approve_run:{$run->id}:"));
+
+    $live = fn () => ChatApprovalToken::where('migration_run_id', $run->id)
+        ->where('expires_at', '>', now())->whereNull('used_at')->count();
+    expect($live())->toBe(2)
+        ->and($run->fresh()->chat_renewed_at)->not->toBeNull()
+        ->and($run->fresh()->status)->toBe(MigrationRunStatus::Pending);
+
+    // Dead tokens inside the renewal window do not bring another card.
+    ChatApprovalToken::where('migration_run_id', $run->id)->update(['expires_at' => now()->subMinute()]);
+    $this->travel(2)->hours();
+    $this->artisan('requests:remind')->assertSuccessful();
+    Http::assertSentCount(2);
+
+    $this->travel(23)->hours();
+    $this->artisan('requests:remind')->assertSuccessful();
+    Http::assertSentCount(4);
+    expect($live())->toBe(2);
+});
+
+test('no run card is renewed when there is nothing to decide in chat', function (Closure $change) {
+    Http::fake();
+    config(['queryproxy.pending_remind_after_hours' => 0]);
+    [$world, $run] = remindRunSetup();
+    $change($world, $run);
+
+    $this->travel(30)->hours();
+    $this->artisan('requests:remind')->assertSuccessful();
+
+    Http::assertNothingSent();
+    expect($run->fresh()->chat_renewed_at)->toBeNull();
+})->with([
+    'the run is decided' => [fn ($world, $run) => $run->forceFill(['status' => MigrationRunStatus::Rejected])->save()],
+    'migration management is off' => [fn () => config(['queryproxy.migrations.enabled' => false])],
+    'the team has no enabled integration' => [fn ($world) => ChatIntegration::where('team_id', $world->team->id)->update(['enabled' => false])],
+]);
 
 test('the reminder command is scheduled', function () {
     $events = collect(app(Schedule::class)->events())

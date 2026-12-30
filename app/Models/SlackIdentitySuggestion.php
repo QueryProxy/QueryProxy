@@ -25,6 +25,8 @@ class SlackIdentitySuggestion extends Model
     protected function casts(): array
     {
         return [
+            'team_id' => 'integer',
+            'user_id' => 'integer',
             'dismissed_at' => 'datetime',
         ];
     }

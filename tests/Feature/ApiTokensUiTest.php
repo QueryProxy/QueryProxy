@@ -134,6 +134,7 @@ test('a user without the DBA role is not offered approvals:write and cannot smug
 });
 
 test('a DBA is offered every scope', function () {
+    config(['queryproxy.migrations.enabled' => true]);
     $world = ApiWorld::make();
 
     $component = Livewire::actingAs($world->dba)->test(ApiTokens::class);
@@ -152,6 +153,60 @@ test('an auditor is offered neither submit, results nor approvals', function () 
         ->assertDontSee('requests:submit')
         ->assertDontSee('results:read')
         ->assertDontSee('approvals:write');
+});
+
+test('migration scopes follow the team role', function () {
+    config(['queryproxy.migrations.enabled' => true]);
+    $world = ApiWorld::make();
+
+    foreach ([$world->dba, $world->developer, $world->admin] as $reader) {
+        Livewire::actingAs($reader)->test(ApiTokens::class)->assertSee('migrations:read');
+    }
+
+    Livewire::actingAs($world->developer)->test(ApiTokens::class)->assertSee('migrations:apply');
+
+    Livewire::actingAs($world->auditor)
+        ->test(ApiTokens::class)
+        ->assertSee('migrations:read')
+        ->assertDontSee('migrations:apply')
+        ->set('name', 'sneaky')
+        ->set('scopes', ['migrations:apply'])
+        ->set('confirmPassword', 'password')
+        ->call('create')
+        ->assertHasErrors('scopes')
+        ->assertNotDispatched('api-token-created');
+
+    Livewire::actingAs(User::factory()->create())
+        ->test(ApiTokens::class)
+        ->assertDontSee('migrations:read')
+        ->assertDontSee('migrations:apply');
+
+    expect(PersonalAccessToken::count())->toBe(0);
+});
+
+test('the approval scope says that it decides migration runs too', function () {
+    $world = ApiWorld::make();
+
+    Livewire::actingAs($world->dba)
+        ->test(ApiTokens::class)
+        ->assertSee('Approve and reject requests and migration runs');
+});
+
+test('no migration scope is offered while migration management is off', function () {
+    config(['queryproxy.migrations.enabled' => false]);
+    $world = ApiWorld::make();
+
+    Livewire::actingAs($world->dba)
+        ->test(ApiTokens::class)
+        ->assertDontSee('migrations:read')
+        ->assertDontSee('migrations:apply')
+        ->set('name', 'early')
+        ->set('scopes', ['migrations:read'])
+        ->set('confirmPassword', 'password')
+        ->call('create')
+        ->assertHasErrors('scopes');
+
+    expect(PersonalAccessToken::count())->toBe(0);
 });
 
 test('the lifetime is required and capped by the configured maximum', function () {

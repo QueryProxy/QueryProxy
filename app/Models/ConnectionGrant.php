@@ -26,6 +26,9 @@ class ConnectionGrant extends Pivot
     protected function casts(): array
     {
         return [
+            'connection_id' => 'integer',
+            'user_id' => 'integer',
+            'granted_by' => 'integer',
             'access_level' => GrantAccessLevel::class,
             'expires_at' => 'datetime',
         ];

@@ -4,7 +4,8 @@ name: CLI end-to-end
 # this server: the application is booted on a throw-away SQLite database with a
 # queue worker, and `qp submit --wait` is driven through approve, reject,
 # failure and timeout, with a second user deciding through the REST API
-# (ADR-024). See tests/Shell/cli-e2e.sh.
+# (ADR-024). `qp migrate apply --wait` (ADR-031) runs the same way against a
+# PostgreSQL target with a migration worker. See tests/Shell/cli-e2e.sh.
 #
 # It runs when the API, its specification or the script change - those are what
 # can break the client - and on demand. Needs the QueryProxy/qp repository to
@@ -23,6 +24,9 @@ on:
       - 'app/Services/Api/**'
       - 'app/Services/Approvals/**'
       - 'app/Services/Requests/**'
+      - 'app/Services/Migrations/**'
+      - 'app/Jobs/ApplyMigrationStep.php'
+      - 'config/queue.php'
       - 'app/Policies/**'
       - 'app/Support/Csv.php'
       - 'docs/openapi.yaml'
@@ -36,6 +40,9 @@ on:
       - 'app/Services/Api/**'
       - 'app/Services/Approvals/**'
       - 'app/Services/Requests/**'
+      - 'app/Services/Migrations/**'
+      - 'app/Jobs/ApplyMigrationStep.php'
+      - 'config/queue.php'
       - 'app/Policies/**'
       - 'app/Support/Csv.php'
       - 'docs/openapi.yaml'
@@ -55,6 +62,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
+    # The migration target (SQLite cannot be one). Credentials and port are the
+    # script's defaults; the image is the pin of docker-compose.integration.yml.
+    services:
+      postgres:
+        image: postgres:17.12@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+        env:
+          POSTGRES_DB: queryproxy_test
+          POSTGRES_USER: queryproxy_test
+          POSTGRES_PASSWORD: queryproxy_test
+        ports:
+          - 15432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U queryproxy_test -d queryproxy_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 40
+
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,14 +89,14 @@ jobs:
           repository: QueryProxy/qp
           # Pinned to a qp release so a broken qp commit cannot turn an
           # unrelated server pull request red. Bump it with each qp release.
-          ref: v0.4.1
+          ref: v0.5.0
           path: qp
           persist-credentials: false
 
       - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
           php-version: '8.5'
-          extensions: pdo_sqlite, intl, zip, bcmath
+          extensions: pdo_sqlite, pdo_pgsql, intl, zip, bcmath
           coverage: none
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0

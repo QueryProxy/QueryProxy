@@ -45,9 +45,14 @@ final class InspectionResult
         return false;
     }
 
+    /**
+     * The statements as they are stored and run, separated by a ";" on its own
+     * line: a statement may end in a line comment, which would swallow a ";"
+     * written behind it.
+     */
     public function preparedSql(): string
     {
-        return implode(";\n", array_map(
+        return implode("\n;\n", array_map(
             fn (StatementInfo $s) => $s->preparedSql,
             $this->statements,
         ));

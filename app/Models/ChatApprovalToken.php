@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Enums\MigrationRunStatus;
 use App\Enums\QueryRequestStatus;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Model;
@@ -9,8 +10,9 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Support\Str;
 
 /**
- * A single-use nonce bound to one query request, embedded in the Approve /
- * Reject controls of the chat message we send out.
+ * A single-use nonce bound to one query request or one migration run (never
+ * both), embedded in the Approve / Reject controls of the chat message we send
+ * out.
  *
  * It deliberately does *not* identify the approver: an incoming webhook only
  * reaches a channel, never a DM, so one message is seen by every DBA in the
@@ -20,7 +22,7 @@ use Illuminate\Support\Str;
  * longer enough to forge a decision out of thin air or to replay a captured
  * one.
  */
-#[Fillable(['query_request_id', 'token_hash', 'expires_at', 'used_at'])]
+#[Fillable(['query_request_id', 'migration_run_id', 'token_hash', 'expires_at', 'used_at'])]
 class ChatApprovalToken extends Model
 {
     /**
@@ -32,6 +34,8 @@ class ChatApprovalToken extends Model
     protected function casts(): array
     {
         return [
+            'query_request_id' => 'integer',
+            'migration_run_id' => 'integer',
             'expires_at' => 'datetime',
             'used_at' => 'datetime',
         ];
@@ -43,15 +47,15 @@ class ChatApprovalToken extends Model
     }
 
     /**
-     * Mint a token for the request and return its plaintext, which is the only
-     * moment the plaintext exists on our side.
+     * Mint a token for the request or run and return its plaintext, which is
+     * the only moment the plaintext exists on our side.
      */
-    public static function issueFor(QueryRequest $request): string
+    public static function issueFor(QueryRequest|MigrationRun $subject): string
     {
         $token = Str::random(40);
 
         static::create([
-            'query_request_id' => $request->id,
+            self::subjectColumn($subject) => $subject->id,
             'token_hash' => static::hash($token),
             'expires_at' => now()->addHours(self::LIFETIME_HOURS),
         ]);
@@ -69,15 +73,15 @@ class ChatApprovalToken extends Model
         return hash('sha256', $token);
     }
 
-    /** Is this token live, unused and bound to exactly this request? */
-    public static function isValidFor(QueryRequest $request, string $token): bool
+    /** Is this token live, unused and bound to exactly this request or run? */
+    public static function isValidFor(QueryRequest|MigrationRun $subject, string $token): bool
     {
         if ($token === '') {
             return false;
         }
 
         return static::query()
-            ->where('query_request_id', $request->id)
+            ->where(self::subjectColumn($subject), $subject->id)
             ->where('token_hash', static::hash($token))
             ->where('expires_at', '>', now())
             ->whereNull('used_at')
@@ -85,19 +89,21 @@ class ChatApprovalToken extends Model
     }
 
     /**
-     * Did this token authorize the request once, and has it merely timed out
-     * while the request is still waiting? Only someone holding the real
+     * Did this token authorize the request or run once, and has it merely timed
+     * out while the subject is still waiting? Only someone holding the real
      * plaintext can match the hash, so telling them "expired" reveals nothing
      * a stranger could probe for.
      */
-    public static function hasExpiredFor(QueryRequest $request, string $token): bool
+    public static function hasExpiredFor(QueryRequest|MigrationRun $subject, string $token): bool
     {
-        if ($token === '' || $request->status !== QueryRequestStatus::Pending) {
+        $pending = $subject instanceof MigrationRun ? MigrationRunStatus::Pending : QueryRequestStatus::Pending;
+
+        if ($token === '' || $subject->status !== $pending) {
             return false;
         }
 
         return static::query()
-            ->where('query_request_id', $request->id)
+            ->where(self::subjectColumn($subject), $subject->id)
             ->where('token_hash', static::hash($token))
             ->where('expires_at', '<=', now())
             ->whereNull('used_at')
@@ -109,16 +115,22 @@ class ChatApprovalToken extends Model
      * two callbacks racing on the same message cannot both claim it — the
      * loser gets false and is turned away.
      */
-    public static function consume(QueryRequest $request, string $token): bool
+    public static function consume(QueryRequest|MigrationRun $subject, string $token): bool
     {
         if ($token === '') {
             return false;
         }
 
         return static::query()
-            ->where('query_request_id', $request->id)
+            ->where(self::subjectColumn($subject), $subject->id)
             ->where('token_hash', static::hash($token))
             ->whereNull('used_at')
             ->update(['used_at' => now()]) === 1;
+    }
+
+    /** A request and a run can share an id: each is looked up in its own column only. */
+    private static function subjectColumn(QueryRequest|MigrationRun $subject): string
+    {
+        return $subject instanceof MigrationRun ? 'migration_run_id' : 'query_request_id';
     }
 }

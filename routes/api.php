@@ -2,6 +2,8 @@
 
 use App\Http\Controllers\Api\V1\ApprovalController;
 use App\Http\Controllers\Api\V1\ConnectionController;
+use App\Http\Controllers\Api\V1\MigrationProjectController;
+use App\Http\Controllers\Api\V1\MigrationRunController;
 use App\Http\Controllers\Api\V1\RequestController;
 use App\Http\Controllers\Api\V1\RequestResultController;
 use App\Http\Middleware\ThrottleFailedApiAuthentication;
@@ -44,4 +46,46 @@ Route::prefix('v1')->name('api.v1.')->middleware([ThrottleFailedApiAuthenticatio
     Route::post('requests/{queryRequest}/cancel', [ApprovalController::class, 'cancel'])
         ->middleware('abilities:requests:submit')
         ->name('requests.cancel');
+
+    // Migration management (ADR-031), 404 while QUERYPROXY_MIGRATIONS_ENABLED is false. The API reads and
+    // requests runs; writing, publishing, withdrawing and resolving stay in the web UI (ADR-024 Amendment).
+    // A target is addressed by its connection id: the (project, connection) pair owns the ledger.
+    Route::middleware('migrations.enabled')->name('migrations.')->group(function () {
+        // Digits only, and no more than an integer column holds: the router answers 404 for anything else.
+        $id = '[0-9]{1,18}';
+
+        Route::get('migration-projects', [MigrationProjectController::class, 'index'])
+            ->middleware('abilities:migrations:read')
+            ->name('projects.index');
+
+        Route::get('migration-projects/{migrationProject}', [MigrationProjectController::class, 'show'])
+            ->where(['migrationProject' => $id])
+            ->middleware('abilities:migrations:read')
+            ->name('projects.show');
+
+        Route::get('migration-projects/{migrationProject}/targets/{connectionId}', [MigrationProjectController::class, 'target'])
+            ->where(['migrationProject' => $id, 'connectionId' => $id])
+            ->middleware('abilities:migrations:read')
+            ->name('targets.show');
+
+        Route::post('migration-projects/{migrationProject}/targets/{connectionId}/runs', [MigrationRunController::class, 'store'])
+            ->where(['migrationProject' => $id, 'connectionId' => $id])
+            ->middleware('abilities:migrations:apply')
+            ->name('runs.store');
+
+        Route::get('migration-runs/{migrationRun}', [MigrationRunController::class, 'show'])
+            ->where(['migrationRun' => $id])
+            ->middleware('abilities:migrations:read')
+            ->name('runs.show');
+
+        Route::post('migration-runs/{migrationRun}/approve', [ApprovalController::class, 'approveRun'])
+            ->where(['migrationRun' => $id])
+            ->middleware('abilities:approvals:write')
+            ->name('runs.approve');
+
+        Route::post('migration-runs/{migrationRun}/reject', [ApprovalController::class, 'rejectRun'])
+            ->where(['migrationRun' => $id])
+            ->middleware('abilities:approvals:write')
+            ->name('runs.reject');
+    });
 });

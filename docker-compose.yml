@@ -49,9 +49,12 @@ volumes:
 #    environment:
 #      QUERYPROXY_RUN_WORKER: "false"
 #      QUERYPROXY_RUN_SCHEDULER: "false"
+#      QUERYPROXY_RUN_MIGRATION_WORKER: "false"
 #
 #  worker:
 #    image: queryproxy/queryproxy:latest
+#    # Keeps PHP off PID 1, where the kernel ignores the alarm behind a hard time limit.
+#    init: true
 #    # --timeout must stay QUERYPROXY_EXECUTION_TIMEOUT + 10. The image's
 #    # entrypoint computes exactly that into QUERYPROXY_WORKER_TIMEOUT before it
 #    # runs this command, so read it from there ($$ stops Compose from expanding
@@ -66,6 +69,30 @@ volumes:
 #    restart: unless-stopped
 #
 # A single container can also run several workers: QUERYPROXY_WORKER_PROCESSES=4.
+#
+# --- Migration management (ADR-031) ---
+# Off by default. Set QUERYPROXY_MIGRATIONS_ENABLED: "true" on the app (and on
+# every worker container) to turn it on: the image then also starts a
+# `worker-migrations` supervisord program, a single process on the `migrations`
+# queue that never shares a worker with queries. One migration may run for up to
+# QUERYPROXY_MIGRATION_TIMEOUT seconds (default 3600, at most 86400); the
+# worker is stopped after 30 seconds on a restart, interrupting a running
+# migration instead of waiting for it. To run it as its own service instead,
+# set QUERYPROXY_RUN_MIGRATION_WORKER: "false" on `app` and add:
+#
+#  migration-worker:
+#    image: queryproxy/queryproxy:latest
+#    # Keeps PHP off PID 1, where the kernel ignores the alarm behind a hard time limit.
+#    init: true
+#    # --timeout must stay QUERYPROXY_MIGRATION_TIMEOUT + 10; the entrypoint
+#    # computes it into QUERYPROXY_MIGRATION_WORKER_TIMEOUT (read it here, as above).
+#    command: sh -c 'exec php artisan queue:work migrations --queue=migrations --tries=1 --timeout="$${QUERYPROXY_MIGRATION_WORKER_TIMEOUT:?set by the image entrypoint}"'
+#    stop_grace_period: 30s
+#    environment: (same as the worker, plus QUERYPROXY_MIGRATIONS_ENABLED: "true")
+#    volumes:
+#      - queryproxy-data:/var/www/html/storage/app
+#    depends_on: [app]
+#    restart: unless-stopped
 #
 # --- Using MySQL or PostgreSQL for the application database instead ---
 # 1. Uncomment the service below and point the app's DB_* env vars at it:

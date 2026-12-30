@@ -112,6 +112,34 @@ enum AuditEvent: string
     // Schema explorer (ADR-029)
     case SchemaRead = 'schema.read';
 
+    // Migration management (ADR-031)
+    case MigrationProjectCreated = 'migration_project.created';
+    case MigrationProjectUpdated = 'migration_project.updated';
+    case MigrationTargetAdded = 'migration_target.added';
+    case MigrationTargetRemoved = 'migration_target.removed';
+    case MigrationDraftCreated = 'migration.draft_created';
+    case MigrationDraftUpdated = 'migration.draft_updated';
+    case MigrationPublished = 'migration.published';
+    case MigrationWithdrawn = 'migration.withdrawn';
+    case MigrationBaselined = 'migration.baselined';
+    case MigrationRunRequested = 'migration_run.requested';
+    case MigrationRunApproved = 'migration_run.approved';
+    case MigrationRunRejected = 'migration_run.rejected';
+    case MigrationRunCancelled = 'migration_run.cancelled';
+    case MigrationRunStarted = 'migration_run.started';
+    case MigrationStepApplied = 'migration_run.step_applied';
+    case MigrationStepFailed = 'migration_run.step_failed';
+    case MigrationTargetLocked = 'migration_target.locked';
+    case MigrationStepUnknown = 'migration_run.step_unknown';
+    case MigrationStepVerified = 'migration_run.step_verified';
+    case MigrationLateCompletion = 'migration.late_completion';
+    case MigrationRunStopRequested = 'migration_run.stop_requested';
+    case MigrationRunStopSignalled = 'migration_run.stop_signalled';
+    case MigrationRunStopped = 'migration_run.stopped';
+    case MigrationStepResolved = 'migration_run.step_resolved';
+    case MigrationTargetUnlocked = 'migration_target.unlocked';
+    case MigrationRunRetried = 'migration_run.retried';
+
     public function description(): string
     {
         return match ($this) {
@@ -201,6 +229,33 @@ enum AuditEvent: string
             self::ResultDownloaded => 'The stored result of a request was downloaded (since v0.4.0 the REST API records metadata.channel = api and metadata.format).',
 
             self::SchemaRead => 'The table and column names of a connection were read from the target database for the schema explorer, through the fixed catalog queries and without an approval (ADR-029). Written for live reads only, not for answers served from the cache (metadata.source = live, metadata.objects = tables and views, metadata.columns, metadata.refreshed tells whether the user asked to bypass the cache, metadata.truncated is set when the size cap cut the listing).',
+
+            self::MigrationProjectCreated => 'A DBA created a migration project (metadata.project_id, metadata.name).',
+            self::MigrationProjectUpdated => 'A DBA renamed or re-described a migration project (metadata.project_id, metadata.name, metadata.previous_name).',
+            self::MigrationTargetAdded => 'A DBA made a connection a target of a migration project (metadata.project_id, metadata.project, metadata.driver).',
+            self::MigrationTargetRemoved => 'A DBA removed a target from a migration project; only possible while the target has no open run, is not locked and its ledger is empty (metadata.project_id, metadata.project).',
+            self::MigrationDraftCreated => 'A draft migration was written in a project (metadata.project_id, metadata.migration_id, metadata.title). The scripts are not recorded.',
+            self::MigrationDraftUpdated => 'A draft migration was changed (metadata.project_id, metadata.migration_id, metadata.title). The scripts are not recorded.',
+            self::MigrationPublished => 'A draft migration was published: numbered, its transaction mode decided and its content frozen (metadata.project_id, metadata.migration_id, metadata.sequence, metadata.title, metadata.tx_mode = transactional | per_statement | non_transactional, metadata.checksum).',
+            self::MigrationWithdrawn => 'A published migration that was applied nowhere was withdrawn; its number is not reused (metadata.project_id, metadata.migration_id, metadata.sequence, metadata.title).',
+            self::MigrationBaselined => 'A DBA marked the migrations up to a number as applied on a target with an empty ledger, without running them (metadata.project_id, metadata.project, metadata.run_id, metadata.through_sequence, metadata.migrations, optional metadata.note).',
+            self::MigrationRunRequested => 'A run was requested on a migration target: apply (a contiguous range from the first pending migration) or rollback (the migration applied last) (metadata.run_id, metadata.project_id, metadata.project, metadata.kind = apply | rollback, metadata.from_sequence, metadata.to_sequence, optional metadata.note).',
+            self::MigrationRunApproved => 'A migration run was approved and queued (metadata.run_id, metadata.project_id, metadata.kind, metadata.channel = web | api | slack | teams, metadata.steps; metadata.override marks an admin override or a self-approval; an override always carries metadata.reason).',
+            self::MigrationRunRejected => 'A migration run was rejected, with channel and reason (metadata.run_id, metadata.project_id, metadata.channel, metadata.reason). The target is released.',
+            self::MigrationRunCancelled => 'A pending migration run was cancelled by its requester or an admin (metadata.run_id, metadata.project_id, metadata.channel). The target is released.',
+            self::MigrationRunStarted => 'The first step of an approved migration run was claimed by a worker and the run started on its target (metadata.run_id, metadata.project_id, metadata.kind = apply | rollback, metadata.steps).',
+            self::MigrationStepApplied => 'One migration of a run finished on its target and was written to the ledger (rollback: the migration was taken back) (metadata.run_id, metadata.project_id, metadata.step_id, metadata.migration_id, metadata.sequence, metadata.kind, metadata.tx_mode = transactional | per_statement | non_transactional, metadata.statements, metadata.duration_ms; metadata.run_finished is true on the last step of the run).',
+            self::MigrationStepFailed => 'One migration of a run did not finish and stopped the run (metadata.run_id, metadata.project_id, metadata.step_id, metadata.migration_id, metadata.sequence, metadata.outcome = not_applied | partial | unknown, metadata.tx_mode, metadata.statement = the number of the statement that failed, absent when none was sent, metadata.applied_statements = statements that took effect on the target, metadata.error = redacted and masked).',
+            self::MigrationTargetLocked => 'A migration target was locked until a DBA resolves it, because a step failed or its outcome is unknown (metadata.run_id, metadata.project_id, metadata.step_id, metadata.reason = failed | unknown | interrupted | cancelled).',
+            self::MigrationStepUnknown => 'The reaper (or the failed-job hook) found a migration step whose worker was gone and could not establish from the target whether the migration took effect; the step is `unknown` and the target stays locked (metadata.run_id, metadata.project_id, metadata.step_id, metadata.migration_id, metadata.sequence, metadata.tx_mode, metadata.settled_by = reaper | job_failed, metadata.session = gone | alive | unknown, metadata.statement = the number of the statement that was running, absent when none, metadata.applied_statements = statements known to have taken effect, metadata.error).',
+            self::MigrationStepVerified => 'The reaper established that a migration whose worker was gone had taken effect, and wrote the step as applied: from the target (PostgreSQL pg_xact_status = committed) or from the own records of the step (every statement recorded as succeeded); a rollback step also takes its migration out of the ledger; the run still ends as failed and the target stays locked until a DBA looks at it (metadata.run_id, metadata.project_id, metadata.step_id, metadata.migration_id, metadata.sequence, metadata.tx_mode, metadata.settled_by = reaper | job_failed, metadata.proof = pg_xact_status | statements, metadata.xid, absent for statements).',
+            self::MigrationLateCompletion => 'A worker finished a migration step after the reaper had already settled it; its result was not written over the settled record (metadata.run_id, metadata.project_id, metadata.step_id, metadata.migration_id, metadata.sequence, metadata.worker_outcome = what the worker found, metadata.recorded_outcome = the status the step has, metadata.statement when a single statement was the late part).',
+            self::MigrationRunStopRequested => 'The requester, a DBA of the team or an admin asked to stop a queued or running migration run: after the current statement, or by cancelling the running statement (metadata.run_id, metadata.project_id, metadata.mode = after_statement | kill, metadata.escalated is true when it turned an earlier after_statement request into kill, metadata.repeated is true when kill was asked for again while the statement still ran).',
+            self::MigrationRunStopSignalled => 'The cancel signal of a kill stop request was sent to the target session of the running statement (metadata.run_id, metadata.project_id, metadata.signalled = whether the target accepted it; when false the statement may still be running and kill can be requested again). Absent when no statement was running.',
+            self::MigrationRunStopped => 'A migration run ended because it was stopped. The worker settled the step it was on and no further statement was sent (metadata.run_id, metadata.project_id, metadata.step_id, metadata.migration_id, metadata.sequence, metadata.mode = after_statement | kill, metadata.outcome = not_applied | partial | unknown, metadata.applied_statements = statements that took effect on the target, metadata.target = ready when the stop provably left nothing behind, locked otherwise, metadata.error). A locked target also gets a migration_target.locked entry.',
+            self::MigrationStepResolved => 'A DBA stated that a failed or doubtful migration is in place after all ("mark as applied"): the step is recorded as resolved_applied, enters the ledger (a rollback step takes its migration out of it) and the target is unlocked (metadata.run_id, metadata.project_id, metadata.step_id, metadata.migration_id, metadata.sequence, metadata.kind = apply | rollback, metadata.previous_outcome = not_applied | partial | unknown, optional metadata.note).',
+            self::MigrationTargetUnlocked => 'A DBA lifted the lock of a migration target (metadata.project_id, metadata.step_id, metadata.run_id, metadata.via = marked_applied | proven_applied | withdrawn; proven_applied means the step had been recorded as applied from proof by the reaper, and the DBA acknowledged that the rest of its run did not execute; withdrawn means the migration was not applied and the DBA withdrew it, in the same transaction as its migration.withdrawn entry).',
+            self::MigrationRunRetried => 'A DBA resolved the lock of a migration target by opening a new run that retries the failed migration; the run still needs its own approval (metadata.run_id, metadata.project_id, metadata.retry_of_run_id, metadata.step_id = the step that locked the target, metadata.migration_id, metadata.sequence, metadata.previous_outcome = not_applied | partial | unknown, metadata.resume_ordinal = the first statement of the new run when the migration runs statement by statement, absent otherwise).',
         };
     }
 

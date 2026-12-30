@@ -8,9 +8,12 @@ use App\Services\Execution\TargetSession;
 use App\Services\Secrets\SecretReference;
 use App\Services\Secrets\SecretResolutionException;
 use App\Services\Secrets\SecretResolver;
+use Closure;
+use Illuminate\Database\Connection as DatabaseConnection;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 use PDO;
+use PDOException;
 use RuntimeException;
 use Throwable;
 
@@ -35,7 +38,7 @@ class DynamicConnectionFactory
 
         $name = $this->connectionName($connection);
 
-        config(["database.connections.{$name}" => $this->configFor($connection)]);
+        $this->register($connection, $name);
 
         return $name;
     }
@@ -52,7 +55,7 @@ class DynamicConnectionFactory
 
         $name = $this->readConnectionName($connection);
 
-        config(["database.connections.{$name}" => $this->configFor($connection, readIdentity: true)]);
+        $this->register($connection, $name, readIdentity: true);
 
         return $name;
     }
@@ -84,6 +87,123 @@ class DynamicConnectionFactory
         config(["database.connections.{$name}" => $config]);
 
         return $name;
+    }
+
+    /**
+     * Register a connection that user SQL runs on. Every session a pgsql one
+     * opens must read plain strings the way the SQL guard does: a backslash in
+     * a '...' string is a plain character. With standard_conforming_strings off
+     * the server reads it as an escape and would run another statement than the
+     * one that was checked, so the session is checked before it is handed out.
+     */
+    private function register(Connection $connection, string $name, bool $readIdentity = false): void
+    {
+        $config = $this->configFor($connection, $readIdentity);
+        config(["database.connections.{$name}" => $config]);
+
+        if ($connection->driver !== DbDriver::Pgsql) {
+            return;
+        }
+
+        // Creates the connection object only, nothing is sent until it is used.
+        $db = DB::connection($name);
+        $this->checkOnOpen($db, $config, $name);
+
+        // A reconnect gives the object a new, unchecked way to open.
+        $db->setReconnector(function (DatabaseConnection $db) use ($config, $name): void {
+            DB::reconnect($db->getNameWithReadWriteType());
+            $this->checkOnOpen($db, $config, $name);
+        });
+    }
+
+    /** @return array<string, string> */
+    protected function pgsqlStartupSettings(): array
+    {
+        return ['standard_conforming_strings' => 'on'];
+    }
+
+    /**
+     * Wrap the step that opens the connection's PDO, so that the session is
+     * checked before the caller gets it. A session that fails is not kept: the
+     * next use opens and checks another.
+     *
+     * @param  array<string, mixed>  $config
+     */
+    private function checkOnOpen(DatabaseConnection $db, array $config, string $name): void
+    {
+        $asConfigured = $db->getRawPdo();
+
+        // Already open (checked then), or a driver-level extension's own PDO.
+        if (! $asConfigured instanceof Closure) {
+            return;
+        }
+
+        // The same connection settings, TLS included, plus the start-up ones.
+        $askingForOn = app('db.factory')
+            ->make($config + ['server_options' => $this->pgsqlStartupSettings()], $name)
+            ->getRawPdo();
+
+        $db->setPdo(fn (): PDO => $this->openPgsqlSession($asConfigured, $askingForOn));
+    }
+
+    /**
+     * The first login is the configured one, with nothing added: a target
+     * whose setting is on sees no difference, whatever stands in front of it,
+     * and a failed login is reported as it is and not tried again. Only a
+     * session that comes up with the setting off is replaced by a second login
+     * that asks for on at start-up. That is a start-up parameter and not a SET,
+     * because RESET ALL and DISCARD ALL give a session back its start-up
+     * values.
+     *
+     * @param  Closure(): PDO  $asConfigured
+     * @param  Closure(): PDO  $askingForOn
+     *
+     * @throws RuntimeException when no session with the setting on can be had
+     */
+    private function openPgsqlSession(Closure $asConfigured, Closure $askingForOn): PDO
+    {
+        $pdo = $asConfigured();
+
+        if ($this->readsStandardStrings($pdo)) {
+            return $pdo;
+        }
+
+        // Closed before the second login: the role may be limited to one connection.
+        unset($pdo);
+
+        $refusal = 'Refusing to run: standard_conforming_strings is off on this PostgreSQL session and QueryProxy could not set it on, '.
+            'so it cannot vouch that the SQL it checked is the SQL the server would run. '.
+            'QueryProxy asks for it with a start-up parameter; a connection pooler in front of the server may drop or refuse that. '.
+            'Set standard_conforming_strings = on for the server, the database or the role, or connect without the pooler.';
+
+        try {
+            $pdo = $askingForOn();
+        } catch (PDOException $e) {
+            throw new RuntimeException($refusal.' The login that asked for it failed: '.$e->getMessage(), previous: $e);
+        }
+
+        if (! $this->readsStandardStrings($pdo)) {
+            throw new RuntimeException($refusal);
+        }
+
+        return $pdo;
+    }
+
+    /**
+     * Whether the session reads the setting as on, and would again after
+     * RESET ALL: a pooler may have applied it with a SET that a reset undoes.
+     * RESET is how to ask that on every PostgreSQL-compatible server. SHOW is a
+     * command of its own, nothing on the target can answer for it.
+     */
+    private function readsStandardStrings(PDO $pdo): bool
+    {
+        $pdo->exec('RESET standard_conforming_strings');
+
+        // Emulated: nothing is prepared on the server, which a transaction pooler could not keep track of.
+        $show = $pdo->prepare('SHOW standard_conforming_strings', [PDO::ATTR_EMULATE_PREPARES => true]);
+        $show->execute();
+
+        return $show->fetchColumn() === 'on';
     }
 
     /**
@@ -205,7 +325,10 @@ class DynamicConnectionFactory
             $connection->database,
         ], fn ($value) => is_string($value) && $value !== ''));
 
-        return $secrets === [] ? $message : str_replace($secrets, '[redacted]', $message);
+        // strtr takes the longest value first at each place and does not read its own replacements again. One
+        // value after another would leave part of a host that holds the user name or the password. The mark
+        // stands for itself, so that a second pass does not find a value inside it.
+        return $secrets === [] ? $message : strtr($message, array_fill_keys($secrets, '[redacted]') + ['[redacted]' => '[redacted]']);
     }
 
     public function purge(Connection $connection): void

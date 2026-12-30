@@ -42,6 +42,10 @@ It is a single Laravel monolith with no external dependencies by default.
   `UPDATE` / `DELETE` without `WHERE` are rejected, `SELECT` without `LIMIT` gets
   `LIMIT 1000` injected (hard cap `10000`), and statements that hand out
   server-level code execution or file access are blocked outright.
+- **Migrations** (from 0.5.0, off by default): versioned SQL scripts for
+  PostgreSQL, MySQL and MariaDB targets, written in the web UI, applied and rolled
+  back only after approval, with a ledger per target and no automatic rollback.
+  See the [migrations guide](https://queryproxy.com/docs/migrations/).
 - **Approval workflow:** pending requests wait until a DBA decides; self-approval
   is blocked; every decision records who, when and through which channel.
 - **Time-bound access:** a DBA can grant a connection for a period and at a `read`
@@ -203,7 +207,9 @@ Settings live in `.env`; `.env.example` lists the full set.
 | `QUERYPROXY_SELECT_DEFAULT_LIMIT` | `1000` | LIMIT injected into SELECTs without one |
 | `QUERYPROXY_SELECT_HARD_LIMIT` | `10000` | Larger LIMITs are clamped to this |
 | `QUERYPROXY_EXECUTION_TIMEOUT` | `300` | Max seconds per query execution: a whole number above zero, at most `86400` (a larger value is clamped; anything else falls back to `300`). The target database's own statement timeout is derived from it (minus 5 seconds) |
-| `QUERYPROXY_LOCK_TIMEOUT` | `5` | Seconds a statement waits for a lock on the target database (1 to 3600) |
+| `QUERYPROXY_LOCK_TIMEOUT` | `5` | Seconds a statement waits for a lock on the target database (1 to 3600). On MySQL and MariaDB it also bounds metadata lock waits of write requests |
+| `QUERYPROXY_MIGRATIONS_ENABLED` | `false` | Turn migration management on |
+| `QUERYPROXY_MIGRATION_TIMEOUT` / `_MIGRATION_LOCK_TIMEOUT` | `3600` / `5` | Seconds one migration may run (at most 86400), and a migration statement waits for a lock |
 | `QUERYPROXY_CONNECTION_SLOTS` | `2` | Requests that may run on one target connection at once; `0` disables the limit |
 | `QUERYPROXY_CONNECTION_SLOT_RETRY_DELAY` | `5` | Seconds before a request that found every slot busy retries |
 | `QUERYPROXY_SCHEMA_TIMEOUT` / `_CACHE_TTL` / `_REFRESH_LIMIT` / `_MAX_COLUMNS` | `5` / `3600` / `3` / `20000` | Schema explorer: catalog read timeout in seconds, cache lifetime in seconds (`0` = off), manual refreshes per connection and minute, and the most columns one read returns |
@@ -384,8 +390,10 @@ All pages are at [queryproxy.com/docs](https://queryproxy.com/docs).
 
 ## Project Status
 
-**Beta.** QueryProxy is at version 0.4.5; breaking changes can land in any 0.y
-release and are listed in the [changelog](CHANGELOG.md).
+**Beta.** This source tree is version 0.5.0; the newest published one is the
+[latest release](https://github.com/QueryProxy/QueryProxy/releases/latest).
+Breaking changes can land in any 0.y release and are listed in the
+[changelog](CHANGELOG.md).
 
 ## Contributing
 

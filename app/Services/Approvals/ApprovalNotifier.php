@@ -3,14 +3,24 @@
 namespace App\Services\Approvals;
 
 use App\Enums\TeamRole;
+use App\Jobs\AnnounceMigrationRunStarted;
+use App\Models\MigrationRun;
+use App\Models\MigrationTarget;
 use App\Models\QueryRequest;
 use App\Models\User;
+use App\Notifications\MigrationRunDecided;
+use App\Notifications\MigrationRunFinished;
+use App\Notifications\MigrationRunSubmitted;
+use App\Notifications\MigrationTargetLocked;
 use App\Notifications\QueryRequestDecided;
 use App\Notifications\QueryRequestFinished;
 use App\Notifications\QueryRequestReminder;
 use App\Notifications\QueryRequestStopped;
 use App\Notifications\QueryRequestSubmitted;
 use App\Services\Chat\ChatNotifier;
+use Closure;
+use Illuminate\Database\DatabaseTransactionRecord;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Notification;
 
 /**
@@ -141,5 +151,126 @@ class ApprovalNotifier
         }
 
         $request->requester->notify(new QueryRequestStopped($request, $stoppedBy));
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Migration runs (ADR-031): in-app, e-mail and the team's chat channels.
+    |--------------------------------------------------------------------------
+    */
+
+    /** The team's active DBAs, except the requester of the run, hear that a run waits. */
+    public static function runSubmitted(MigrationRun $run): void
+    {
+        $dbas = $run->project->team->users()
+            ->wherePivot('role', TeamRole::Dba->value)
+            ->where('users.id', '!=', $run->requested_by)
+            ->whereNull('users.suspended_at')
+            ->get();
+
+        Notification::send($dbas, new MigrationRunSubmitted($run));
+
+        self::runChat(fn (ChatNotifier $chat) => $chat->runSubmitted($run));
+    }
+
+    /** The one-time "still pending" nudge: the team's DBAs and any admin who is a member of the team. */
+    public static function runReminder(MigrationRun $run): void
+    {
+        $reviewers = $run->project->team->users()
+            ->where(fn ($query) => $query
+                ->where('team_user.role', TeamRole::Dba->value)
+                ->orWhere('users.is_admin', true))
+            ->where('users.id', '!=', $run->requested_by)
+            ->whereNull('users.suspended_at')
+            ->get();
+
+        Notification::send($reviewers, new MigrationRunSubmitted($run, reminder: true));
+
+        self::runChat(fn (ChatNotifier $chat) => $chat->runReminder($run));
+    }
+
+    /**
+     * Chat only: the buttons of the earlier message expired while the run is
+     * still pending, so the channels get the card again with new tokens.
+     */
+    public static function runCardRenewed(MigrationRun $run): void
+    {
+        self::runChat(fn (ChatNotifier $chat) => $chat->runCardRenewed($run));
+    }
+
+    /**
+     * Chat only: the run began to execute, so its card shows "running". Done by
+     * a queued job, so the caller, the migration worker, goes on to its target
+     * at once.
+     */
+    public static function runStarted(MigrationRun $run): void
+    {
+        AnnounceMigrationRunStarted::dispatch($run->id);
+    }
+
+    /** Chat only, as for a cancelled request: the Slack app card loses its buttons. */
+    public static function runCancelled(MigrationRun $run): void
+    {
+        self::runChat(fn (ChatNotifier $chat) => $chat->refreshRunCard($run));
+    }
+
+    /** Approved or rejected: the requester hears the decision. */
+    public static function runDecided(MigrationRun $run): void
+    {
+        if (! $run->requester->trashed()) {
+            $run->requester->notify(new MigrationRunDecided($run));
+        }
+
+        self::runChat(fn (ChatNotifier $chat) => $chat->runDecided($run));
+    }
+
+    /** The run succeeded, failed or was stopped: the requester hears the outcome. */
+    public static function runFinished(MigrationRun $run): void
+    {
+        if (! $run->requester->trashed()) {
+            $run->requester->notify(new MigrationRunFinished($run));
+        }
+
+        self::runChat(fn (ChatNotifier $chat) => $chat->runFinished($run));
+    }
+
+    /**
+     * The target was locked: the team's DBAs, who resolve it, and the run's
+     * requester, who is waiting on it, hear about it once each.
+     */
+    public static function targetLocked(MigrationTarget $target, ?MigrationRun $run = null): void
+    {
+        $recipients = $target->project->team->users()
+            ->wherePivot('role', TeamRole::Dba->value)
+            ->whereNull('users.suspended_at')
+            ->get();
+
+        if ($run !== null && ! $run->requester->trashed() && ! $run->requester->isSuspended()) {
+            $recipients->push($run->requester);
+        }
+
+        Notification::send($recipients->unique('id')->values(), new MigrationTargetLocked($target, $run));
+    }
+
+    /**
+     * The chat side of a run event talks to Slack or Teams: never inside a
+     * transaction of the application database. Inside one it waits for the
+     * commit and is dropped with a rollback. ChatNotifier logs and swallows its
+     * own failures.
+     *
+     * Not DB::afterCommit(): that waits on the newest transaction of any
+     * connection, and a target's transaction can still be open when a run is
+     * reported as failed. Purging the target would drop the message with it.
+     *
+     * @param  Closure(ChatNotifier): void  $send
+     */
+    private static function runChat(Closure $send): void
+    {
+        $deliver = fn () => $send(app(ChatNotifier::class));
+
+        $open = app('db.transactions')->callbackApplicableTransactions()
+            ->last(fn (DatabaseTransactionRecord $transaction) => $transaction->connection === DB::getDefaultConnection());
+
+        $open === null ? $deliver() : $open->addCallback($deliver);
     }
 }

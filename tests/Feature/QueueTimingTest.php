@@ -303,7 +303,7 @@ test('a write finishing after the request was failed records that it was committ
 });
 
 test('a driver error after the request was failed keeps the original failure', function () {
-    [$request] = timingSetup('UPDATE customers SET active = 0 WHERE id > 1; UPDATE missing_table SET x = 1', ['type' => 'write']);
+    [$request] = timingSetup('UPDATE customers SET active = 0 WHERE id > 1; UPDATE missing_table SET x = 1 WHERE id = 1', ['type' => 'write', 'is_transaction' => true, 'statement_count' => 2]);
     failRequestDuringExecution($request);
 
     app(QueryExecutor::class)->execute($request);
@@ -534,7 +534,7 @@ describe('command-started queue processes', function () {
 });
 
 test('a late driver error is masked in the late completion record', function () {
-    [$request] = timingSetup("UPDATE customers SET active = 0 WHERE id > 1; INSERT INTO customers (id, name) VALUES (1, 'late-secret@example.com')", ['type' => 'write']);
+    [$request] = timingSetup("UPDATE customers SET active = 0 WHERE id > 1; INSERT INTO customers (id, name) VALUES (1, 'late-secret@example.com')", ['type' => 'write', 'is_transaction' => true, 'statement_count' => 2]);
     failRequestDuringExecution($request);
 
     app(QueryExecutor::class)->execute($request);
@@ -592,7 +592,7 @@ test('a worker losing the race to failed() does not notify a second time', funct
 })->with([
     'late read' => ['SELECT id, name FROM customers ORDER BY id LIMIT 10', []],
     'late write' => ['UPDATE customers SET active = 0 WHERE id > 1', ['type' => 'write']],
-    'late driver error' => ['UPDATE customers SET active = 0 WHERE id > 1; UPDATE missing_table SET x = 1', ['type' => 'write']],
+    'late driver error' => ['UPDATE customers SET active = 0 WHERE id > 1; UPDATE missing_table SET x = 1 WHERE id = 1', ['type' => 'write', 'is_transaction' => true, 'statement_count' => 2]],
 ]);
 
 test('failed() leaves a request that already completed alone', function () {

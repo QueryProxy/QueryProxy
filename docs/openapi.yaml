@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: QueryProxy REST API
   version: 1.0.0
-  summary: Submit database query requests, follow them, read their results and decide on them.
+  summary: Submit database query requests and migration runs, follow them and decide on them.
   description: |
     The REST API gives automation (CI pipelines, scripts, a future CLI) the same
     workflow the web UI has. A request submitted here goes through the same
@@ -28,7 +28,23 @@ info:
     | `requests:submit` | Submit a request, cancel your own pending request |
     | `requests:read` | Read a request and list connections |
     | `results:read` | Read the stored result of a completed request |
-    | `approvals:write` | Approve or reject requests you are allowed to review |
+    | `approvals:write` | Approve or reject requests and migration runs you are allowed to review |
+    | `migrations:read` | Read migration projects, their migrations, target ledgers and runs |
+    | `migrations:apply` | Request an apply or a rollback run |
+
+    ## Migrations
+
+    The `/migration-projects` and `/migration-runs` paths exist only while
+    migration management is enabled (`QUERYPROXY_MIGRATIONS_ENABLED`);
+    otherwise they answer `404`. The API reads projects and requests runs. A
+    run lands as `pending` and follows the same approval rules as a request.
+    Migrations cannot be written, published, withdrawn or changed here, and a
+    locked target cannot be resolved here: those are done in the web UI. A
+    target is addressed by the id of its connection.
+
+    The scripts of a run and the error messages of its steps need
+    `migrations:read`, on every operation that returns a run: for a token
+    without it they are `null`.
 
     ## Approval rules
 
@@ -68,7 +84,9 @@ tags:
   - name: Results
     description: Read the stored result of a completed request.
   - name: Approvals
-    description: Decide on pending requests.
+    description: Decide on pending requests and migration runs.
+  - name: Migrations
+    description: Read migration projects and target ledgers, request and follow runs.
 security:
   - bearerAuth: []
 paths:
@@ -370,6 +388,290 @@ paths:
           $ref: '#/components/responses/AlreadyDecided'
         '429':
           $ref: '#/components/responses/TooManyRequests'
+  /api/v1/migration-projects:
+    get:
+      operationId: listMigrationProjects
+      tags: [Migrations]
+      summary: List the migration projects you can see
+      description: |
+        Every project for an admin; otherwise the projects of the teams you belong
+        to, ordered by name.
+      x-scopes-all: [migrations:read]
+      responses:
+        '200':
+          description: The projects.
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/RateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimitRemaining'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MigrationProject'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /api/v1/migration-projects/{projectId}:
+    get:
+      operationId: getMigrationProject
+      tags: [Migrations]
+      summary: Read a project with its targets and migrations
+      description: |
+        Members of the project's team and admins. The migrations come in the order
+        they apply, drafts last, without their scripts; a run returns the scripts it
+        covers.
+      x-scopes-all: [migrations:read]
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '200':
+          description: The project.
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/RateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimitRemaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MigrationProjectEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /api/v1/migration-projects/{projectId}/targets/{connectionId}:
+    get:
+      operationId: getMigrationTarget
+      tags: [Migrations]
+      summary: Read the state and ledger of a target
+      description: |
+        What is applied to the target, what is pending there and whether it is
+        locked. It is read from QueryProxy's own records; the target database is not
+        contacted.
+      x-scopes-all: [migrations:read]
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/ConnectionId'
+      responses:
+        '200':
+          description: The target.
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/RateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimitRemaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MigrationTargetEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /api/v1/migration-projects/{projectId}/targets/{connectionId}/runs:
+    post:
+      operationId: createMigrationRun
+      tags: [Migrations]
+      summary: Request an apply or a rollback run
+      description: |
+        Opens a run in status `pending`; nothing runs until it is approved. Poll
+        `GET /api/v1/migration-runs/{id}` to follow it. A DBA of the project's team,
+        or a developer with a write grant on the connection, may request one. An
+        apply covers the pending migrations from the first one up to
+        `through_sequence`; a rollback takes back the migration applied last. A
+        target holds one open run at a time, and a locked target takes none.
+        The fields are read from the body only. A body field this operation does
+        not take, or one of its fields sent in the query string, is refused with
+        `422`, so that a misspelled or misplaced `through_sequence` cannot widen
+        the range to every pending migration. The scripts in the answer are `null` without `migrations:read`.
+      x-scopes-all: [migrations:apply]
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/ConnectionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMigrationRun'
+      responses:
+        '201':
+          description: The run was opened and waits for approval.
+          headers:
+            Location:
+              description: URL of the new run.
+              schema:
+                type: string
+                format: uri
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/RateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimitRemaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MigrationRunEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: The body is invalid or has an unknown field (an error under that field's name, listing the accepted ones), a field is sent in the query string, or the run cannot be opened (`errors.target`, `errors.sequence`, `errors.migration` or `errors.down_sql`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /api/v1/migration-runs/{runId}:
+    get:
+      operationId: getMigrationRun
+      tags: [Migrations]
+      summary: Read a run
+      description: |
+        Members of the project's team and admins. The scripts are shown as written
+        to DBAs, developers and admins; an auditor gets the redacted form with the
+        literal values replaced.
+      x-scopes-all: [migrations:read]
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+      responses:
+        '200':
+          description: The run.
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/RateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimitRemaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MigrationRunEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /api/v1/migration-runs/{runId}/approve:
+    post:
+      operationId: approveMigrationRun
+      tags: [Approvals]
+      summary: Approve a pending migration run
+      description: |
+        Approves the run and queues its first migration. You cannot approve your own
+        run, and an approval that would be an override (see the description of this
+        API) is refused with `403` and `override_url`, the web form where the
+        reason is given. Reading what you approve needs `migrations:read`:
+        without it the scripts and error messages in the answer are `null`.
+      x-scopes-all: [approvals:write]
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+      responses:
+        '200':
+          description: The run, now `queued`.
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/RateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimitRemaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MigrationRunEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          description: |
+            Not allowed to review this run. When the approval would be an
+            override the answer carries `override_url`.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Error'
+                  - $ref: '#/components/schemas/OverrideRequired'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/AlreadyDecided'
+        '422':
+          description: The migrations of the run changed since it was requested.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+  /api/v1/migration-runs/{runId}/reject:
+    post:
+      operationId: rejectMigrationRun
+      tags: [Approvals]
+      summary: Reject a pending migration run
+      description: |
+        Rejects the run and frees its target. A reason is required; the requester
+        sees it. The scripts in the answer are `null` without `migrations:read`.
+      x-scopes-all: [approvals:write]
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RejectRequest'
+      responses:
+        '200':
+          description: The run, now `rejected`.
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/RateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimitRemaining'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MigrationRunEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/AlreadyDecided'
+        '422':
+          description: The reason is missing or too long.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
 components:
   securitySchemes:
     bearerAuth:
@@ -385,6 +687,30 @@ components:
       in: path
       required: true
       description: Id of the request.
+      schema:
+        type: integer
+        minimum: 1
+    ProjectId:
+      name: projectId
+      in: path
+      required: true
+      description: Id of the migration project.
+      schema:
+        type: integer
+        minimum: 1
+    ConnectionId:
+      name: connectionId
+      in: path
+      required: true
+      description: Id of the connection that is a target of the project.
+      schema:
+        type: integer
+        minimum: 1
+    RunId:
+      name: runId
+      in: path
+      required: true
+      description: Id of the migration run.
       schema:
         type: integer
         minimum: 1
@@ -411,13 +737,15 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
     NotFound:
-      description: No such request or connection, or one that is not visible to the caller.
+      description: |
+        No such request, connection, project, target or run, or one that is not visible to the caller. The
+        migration paths also answer this while migration management is off.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
     AlreadyDecided:
-      description: The request is no longer pending.
+      description: The request or run is no longer pending.
       content:
         application/json:
           schema:
@@ -603,7 +931,9 @@ components:
           type: [integer, 'null']
         error_message:
           type: [string, 'null']
-          description: Why the run failed, with masking applied.
+          description: |
+            Why the run failed, with masking applied. On a `cancelled` write whose stop
+            signal did not reach the database: that the write may have been applied.
         result:
           type: object
           required: [available, row_count, truncated, columns]
@@ -630,3 +960,292 @@ components:
           type: string
           format: uri
           description: The request in the web UI.
+    MigrationProject:
+      type: object
+      required: [id, team_id, name, description, created_at, web_url]
+      properties:
+        id:
+          type: integer
+        team_id:
+          type: integer
+        name:
+          type: string
+        description:
+          type: [string, 'null']
+        created_at:
+          type: string
+          format: date-time
+        web_url:
+          type: string
+          format: uri
+    MigrationProjectDetail:
+      allOf:
+        - $ref: '#/components/schemas/MigrationProject'
+        - type: object
+          required: [targets, migrations]
+          properties:
+            targets:
+              type: array
+              items:
+                $ref: '#/components/schemas/MigrationTarget'
+            migrations:
+              type: array
+              items:
+                $ref: '#/components/schemas/ProjectMigration'
+    MigrationProjectEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/MigrationProjectDetail'
+    MigrationTarget:
+      type: object
+      required: [connection_id, connection_name, driver, state, active_run_id, locked_reason, locked_at]
+      properties:
+        connection_id:
+          type: integer
+        connection_name:
+          type: string
+        driver:
+          type: string
+          enum: [mysql, mariadb, pgsql, sqlite, sqlsrv]
+        state:
+          type: string
+          enum: [ready, running, locked]
+        active_run_id:
+          type: [integer, 'null']
+          description: The open run that holds the target.
+        locked_reason:
+          type: [string, 'null']
+          enum: [failed, unknown, interrupted, cancelled, null]
+        locked_at:
+          type: [string, 'null']
+          format: date-time
+    MigrationTargetStatus:
+      allOf:
+        - $ref: '#/components/schemas/MigrationTarget'
+        - type: object
+          required: [project_id, locked_step, applied, pending]
+          properties:
+            project_id:
+              type: integer
+            locked_step:
+              type: [object, 'null']
+              description: The step that locked the target. A dba resolves it in the web UI.
+              required: [run_id, migration_id, sequence, status, error_message]
+              properties:
+                run_id:
+                  type: integer
+                migration_id:
+                  type: integer
+                sequence:
+                  type: integer
+                status:
+                  type: string
+                  enum: [pending, running, committing, applied, not_applied, partial, unknown, resolved_applied]
+                error_message:
+                  type: [string, 'null']
+            applied:
+              type: array
+              description: The ledger of the target, in sequence order.
+              items:
+                type: object
+                required: [migration_id, sequence, title, run_id, status, applied_at]
+                properties:
+                  migration_id:
+                    type: integer
+                  sequence:
+                    type: integer
+                  title:
+                    type: string
+                  run_id:
+                    type: integer
+                  status:
+                    type: string
+                    enum: [applied, resolved_applied]
+                  applied_at:
+                    type: [string, 'null']
+                    format: date-time
+            pending:
+              type: array
+              description: Published migrations not in the ledger, in the order they apply.
+              items:
+                type: object
+                required: [migration_id, sequence, title, tx_mode]
+                properties:
+                  migration_id:
+                    type: integer
+                  sequence:
+                    type: integer
+                  title:
+                    type: string
+                  tx_mode:
+                    type: [string, 'null']
+                    enum: [transactional, per_statement, non_transactional, null]
+    MigrationTargetEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/MigrationTargetStatus'
+    ProjectMigration:
+      type: object
+      required: [id, sequence, title, status, tx_mode, timeout_seconds, has_down, published_at, withdrawn_at]
+      properties:
+        id:
+          type: integer
+        sequence:
+          type: [integer, 'null']
+          description: Null while the migration is a draft.
+        title:
+          type: string
+        status:
+          type: string
+          enum: [draft, published, withdrawn]
+        tx_mode:
+          type: [string, 'null']
+          enum: [transactional, per_statement, non_transactional, null]
+          description: |
+            How the `up` script runs. In the migrations of a rollback run it is how the `down` script runs.
+            Null when it is not decided (a draft).
+        timeout_seconds:
+          type: [integer, 'null']
+        has_down:
+          type: boolean
+        published_at:
+          type: [string, 'null']
+          format: date-time
+        withdrawn_at:
+          type: [string, 'null']
+          format: date-time
+    ProjectMigrationScripts:
+      allOf:
+        - $ref: '#/components/schemas/ProjectMigration'
+        - type: object
+          required: [up_sql, down_sql, up_sql_redacted, down_sql_redacted]
+          properties:
+            up_sql:
+              type: [string, 'null']
+              description: |
+                The script as written. Null for a viewer who may not see literal values, and for a token
+                without `migrations:read`.
+            down_sql:
+              type: [string, 'null']
+              description: Null without a down script, or for a viewer who may not see literal values.
+            up_sql_redacted:
+              type: [string, 'null']
+              description: |
+                The script with literals replaced by `?`, for viewers who may not see the raw text. Null for a token
+                without `migrations:read`.
+            down_sql_redacted:
+              type: [string, 'null']
+    MigrationRun:
+      type: object
+      required: [id, project_id, connection_id, kind, status, from_sequence, to_sequence, retry_of_run_id, requested_by, note, created_at, reviewed_by, reviewed_at, review_channel, rejection_reason, stop_requested_at, stop_mode, started_at, finished_at, migrations, steps, web_url]
+      properties:
+        id:
+          type: integer
+        project_id:
+          type: integer
+        connection_id:
+          type: integer
+        kind:
+          type: string
+          enum: [apply, rollback, baseline]
+        status:
+          type: string
+          enum: [pending, approved, queued, running, succeeded, failed, stopped, rejected, cancelled]
+        from_sequence:
+          type: integer
+        to_sequence:
+          type: integer
+        retry_of_run_id:
+          type: [integer, 'null']
+        requested_by:
+          type: integer
+          description: Id of the requesting user.
+        note:
+          type: [string, 'null']
+        created_at:
+          type: string
+          format: date-time
+        reviewed_by:
+          type: [integer, 'null']
+        reviewed_at:
+          type: [string, 'null']
+          format: date-time
+        review_channel:
+          type: [string, 'null']
+        rejection_reason:
+          type: [string, 'null']
+        stop_requested_at:
+          type: [string, 'null']
+          format: date-time
+        stop_mode:
+          type: [string, 'null']
+          enum: [after_statement, kill, null]
+        started_at:
+          type: [string, 'null']
+          format: date-time
+        finished_at:
+          type: [string, 'null']
+          format: date-time
+        migrations:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProjectMigrationScripts'
+          description: The migrations the run covers.
+        steps:
+          type: array
+          description: One per migration of the run, once it was approved; empty before that.
+          items:
+            type: object
+            required: [migration_id, sequence, status, error_message, started_at, finished_at, rolled_back_at]
+            properties:
+              migration_id:
+                type: integer
+              sequence:
+                type: integer
+              status:
+                type: string
+                enum: [pending, running, committing, applied, not_applied, partial, unknown, resolved_applied]
+              error_message:
+                type: [string, 'null']
+                description: With masking applied. Null for a token without `migrations:read`.
+              started_at:
+                type: [string, 'null']
+                format: date-time
+              finished_at:
+                type: [string, 'null']
+                format: date-time
+              rolled_back_at:
+                type: [string, 'null']
+                format: date-time
+        web_url:
+          type: string
+          format: uri
+          description: The run in the web UI.
+    MigrationRunEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/MigrationRun'
+    CreateMigrationRun:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [apply, rollback]
+        through_sequence:
+          type: [integer, 'null']
+          minimum: 1
+          description: |
+            Apply only: the number of the last pending migration to cover. Every pending one when omitted.
+            Refused for a rollback.
+        reason:
+          type: [string, 'null']
+          maxLength: 1000
+          description: A note for the approver; returned as `note`.

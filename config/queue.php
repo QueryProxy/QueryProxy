@@ -17,6 +17,17 @@ $executionTimeout = ExecutionTimeout::resolve(env('QUERYPROXY_EXECUTION_TIMEOUT'
 
 $retryAfter = $executionTimeout + 30;
 
+/*
+| The `migrations` connection (ADR-002 Amendment, ADR-031) has its own window,
+| derived from the migration timeout ceiling instead of the query execution
+| timeout: ceiling + 30 seconds, resolved through the same ExecutionTimeout
+| rule as config/queryproxy.php and docker/entrypoint.sh. MIGRATIONS_QUEUE_RETRY_AFTER
+| overrides it.
+*/
+$migrationTimeout = ExecutionTimeout::resolveMigration(env('QUERYPROXY_MIGRATION_TIMEOUT', '3600'));
+
+$migrationsRetryAfter = $migrationTimeout + 30;
+
 return [
 
     /*
@@ -58,6 +69,22 @@ return [
             'table' => env('DB_QUEUE_TABLE', 'jobs'),
             'queue' => env('DB_QUEUE', 'default'),
             'retry_after' => (int) env('DB_QUEUE_RETRY_AFTER', $retryAfter),
+            'after_commit' => false,
+        ],
+
+        /*
+        | Migration jobs: same `jobs` table and application database as the
+        | default connection (so a run's chain can be dispatched in the same
+        | transaction that records it), but a queue and a worker of their own.
+        | The driver is fixed to `database` on purpose, whatever QUEUE_CONNECTION
+        | says for queries.
+        */
+        'migrations' => [
+            'driver' => 'database',
+            'connection' => env('DB_QUEUE_CONNECTION'),
+            'table' => env('DB_QUEUE_TABLE', 'jobs'),
+            'queue' => 'migrations',
+            'retry_after' => (int) env('MIGRATIONS_QUEUE_RETRY_AFTER', $migrationsRetryAfter),
             'after_commit' => false,
         ],
 

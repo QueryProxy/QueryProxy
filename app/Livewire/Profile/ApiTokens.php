@@ -62,6 +62,9 @@ class ApiTokens extends Component
             TokenService::SCOPE_RESULTS_READ => $canFile || $user->isAdmin(),
             // Approving needs the DBA role of a team; an admin who is not a DBA can only override on the web.
             TokenService::SCOPE_APPROVALS_WRITE => $isDba,
+            // Migration scopes exist only with the feature on: every team role reads (PRD 2.3), dbas and developers request runs.
+            TokenService::SCOPE_MIGRATIONS_READ => config('queryproxy.migrations.enabled') && ($roles !== [] || $user->isAdmin()),
+            TokenService::SCOPE_MIGRATIONS_APPLY => config('queryproxy.migrations.enabled') && $canFile,
             default => false,
         }));
     }
@@ -197,7 +200,9 @@ class ApiTokens extends Component
                 TokenService::SCOPE_REQUESTS_READ => 'Read requests and list your connections',
                 TokenService::SCOPE_REQUESTS_SUBMIT => 'Submit query requests and withdraw your own',
                 TokenService::SCOPE_RESULTS_READ => 'Download results of requests you may view',
-                TokenService::SCOPE_APPROVALS_WRITE => 'Approve and reject requests as a DBA (never your own, never an override)',
+                TokenService::SCOPE_APPROVALS_WRITE => 'Approve and reject requests and migration runs as a DBA (never your own, never an override)',
+                TokenService::SCOPE_MIGRATIONS_READ => 'Read migration projects, ledgers and runs',
+                TokenService::SCOPE_MIGRATIONS_APPLY => 'Request migration apply and rollback runs (approval still required)',
             ],
         ]);
     }

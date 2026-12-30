@@ -17,11 +17,15 @@ use App\Services\Execution\BackendCanceller;
 use App\Services\Execution\QueryExecutor;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Database\QueryException;
 use Illuminate\Database\SQLiteConnection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Storage;
 use Livewire\Livewire;
+use Tests\Integration\Migrations\StepProcess;
+use Tests\Support\ApiWorld;
 
 /**
  * Stopping a running query: who may, what changes, what is audited, and what
@@ -100,6 +104,119 @@ test('Cancel: stopping signals the connection with the recorded session id and w
         ->and($log->metadata['signalled'])->toBeTrue()
         ->and($log->metadata['duration_ms'])->toBeGreaterThanOrEqual(3000)
         ->and($log->metadata)->not->toHaveKey('actor');
+});
+
+test('Cancel: a write whose stop signal did not arrive says for good that it may have been applied', function () {
+    mockCanceller(signalled: false);
+    [, $owner, , , , $request] = stopSetup(['type' => 'write']);
+
+    expect(app(ApprovalService::class)->stop($request, $owner))->toBeFalse()
+        ->and($request->fresh()->status)->toBe(QueryRequestStatus::Cancelled)
+        ->and($request->fresh()->error_message)->toBe(ApprovalService::UNDELIVERED_STOP_NOTE)
+        ->toContain(ExecuteQueryRequest::UNKNOWN_WRITE_NOTE);
+
+    // A later look at the page, and the API.
+    $this->actingAs($owner);
+    Livewire::test(Show::class, ['queryRequest' => $request->fresh()])
+        ->assertSee('Outcome unknown')
+        ->assertSee('may have been applied')
+        ->assertDontSee('Execution error');
+
+    ApiWorld::as(ApiWorld::token($owner))->getJson('/api/v1/requests/'.$request->id)
+        ->assertOk()
+        ->assertJsonPath('data.error_message', ApprovalService::UNDELIVERED_STOP_NOTE);
+
+    // The job giving up afterwards (a lost worker) leaves it as it is.
+    (new ExecuteQueryRequest($request->fresh()))->failed(new RuntimeException('worker died'));
+
+    expect($request->fresh()->status)->toBe(QueryRequestStatus::Cancelled)
+        ->and($request->fresh()->error_message)->toBe(ApprovalService::UNDELIVERED_STOP_NOTE);
+});
+
+test('Cancel: a stop by somebody else tells the requester about the warning, by mail and in-app', function (string $type, bool $signalled, bool $warned) {
+    Notification::fake();
+    mockCanceller(signalled: $signalled);
+    [, $owner, $dba, , , $request] = stopSetup(['type' => $type]);
+
+    app(ApprovalService::class)->stop($request, $dba);
+
+    Notification::assertSentTo($owner, QueryRequestStopped::class, function (QueryRequestStopped $n) use ($owner, $warned) {
+        $inApp = $n->toArray($owner)['message'];
+        $mail = (string) $n->toMail($owner)->render();
+
+        expect(str_contains($inApp, ApprovalService::UNDELIVERED_STOP_NOTE))->toBe($warned)
+            ->and(str_contains($mail, 'may have been applied'))->toBe($warned);
+
+        return true;
+    });
+})->with([
+    'a write whose signal did not arrive' => ['write', false, true],
+    'a write whose signal arrived' => ['write', true, false],
+    'a read whose signal did not arrive' => ['read', false, false],
+]);
+
+test('Cancel: the on-screen notice promises no time limit for a MySQL write', function (DbDriver $driver, string $type, bool $bounded) {
+    mockCanceller(signalled: false);
+    [, $owner, , , , $request] = stopSetup(['type' => $type]);
+    $request->connection->forceFill(['driver' => $driver])->save();
+
+    $this->actingAs($owner);
+    $page = Livewire::test(Show::class, ['queryRequest' => $request->fresh()])
+        ->call('stop')
+        ->assertSee('could not be reached');
+
+    $bounded
+        ? $page->assertSee('statement timeout is reached')->assertDontSee('sets no time limit')
+        : $page->assertSee('sets no time limit')->assertDontSee('statement timeout is reached');
+})->with([
+    'a MySQL write' => [DbDriver::Mysql, 'write', false],
+    'a MySQL read' => [DbDriver::Mysql, 'read', true],
+    'a MariaDB write' => [DbDriver::Mariadb, 'write', true],
+    'a PostgreSQL write' => [DbDriver::Pgsql, 'write', true],
+]);
+
+test('Cancel: no other stop carries the warning', function (string $type, bool $signalled) {
+    mockCanceller(signalled: $signalled);
+    [, $owner, , , , $request] = stopSetup(['type' => $type]);
+
+    app(ApprovalService::class)->stop($request, $owner);
+
+    expect($request->fresh()->status)->toBe(QueryRequestStatus::Cancelled)
+        ->and($request->fresh()->error_message)->toBeNull()
+        ->and($request->error_message)->toBeNull();
+})->with([
+    'a write whose signal arrived' => ['write', true],
+    'a read whose signal arrived' => ['read', true],
+    'a read whose signal did not arrive' => ['read', false],
+]);
+
+test('Cancel: a request cancelled before it ran carries no warning', function () {
+    mockCanceller(times: 0);
+    [, $owner, , , , $request] = stopSetup(['type' => 'write', 'status' => QueryRequestStatus::Pending, 'executed_at' => null, 'backend_pid' => null]);
+
+    app(ApprovalService::class)->cancel($request, $owner);
+
+    expect($request->fresh()->status)->toBe(QueryRequestStatus::Cancelled)
+        ->and($request->fresh()->error_message)->toBeNull();
+});
+
+test('Cancel: the warning is there while the signal is still waiting for the target', function () {
+    [, $owner, , , , $request] = stopSetup(['type' => 'write']);
+    $meanwhile = null;
+
+    test()->mock(BackendCanceller::class, function ($mock) use ($request, &$meanwhile) {
+        $mock->shouldReceive('cancel')->once()->andReturnUsing(function () use ($request, &$meanwhile) {
+            // A process lost here must not leave a clean "cancelled" behind.
+            $meanwhile = $request->fresh()->error_message;
+
+            return true;
+        });
+    });
+
+    app(ApprovalService::class)->stop($request, $owner);
+
+    expect($meanwhile)->toBe(ApprovalService::UNDELIVERED_STOP_NOTE)
+        ->and($request->fresh()->error_message)->toBeNull();
 });
 
 test('Cancel: nobody else may stop it and nothing changes when they try', function (string $who) {
@@ -363,6 +480,30 @@ test('Cancel: a statement that finished despite the stop is logged as a late com
     Notification::assertNotSentTo($owner, QueryRequestFinished::class);
 });
 
+test('Cancel: a write that ends after a stop that did not arrive keeps the warning', function (string $sql) {
+    Notification::fake();
+    $request = stopExecutorSetup($sql, ['type' => 'write']);
+    $owner = $request->requester;
+
+    test()->mock(BackendCanceller::class, function ($mock) use ($request, $owner) {
+        $mock->shouldReceive('identify')->once()->andReturnUsing(function () use ($request, $owner) {
+            QueryRequest::whereKey($request->id)->update(['backend_pid' => 4242]);
+            app(ApprovalService::class)->stop(QueryRequest::find($request->id), $owner);
+
+            return ['pid' => 4242, 'token' => null];
+        });
+        $mock->shouldReceive('cancel')->once()->andReturn(false);
+    });
+
+    app(QueryExecutor::class)->execute($request);
+
+    expect($request->fresh()->status)->toBe(QueryRequestStatus::Cancelled)
+        ->and($request->fresh()->error_message)->toBe(ApprovalService::UNDELIVERED_STOP_NOTE);
+})->with([
+    'it goes through' => ['UPDATE customers SET active = 0 WHERE id = 1'],
+    'it fails' => ['UPDATE missing_table SET active = 0 WHERE id = 1'],
+]);
+
 test('Cancel: the job safety net cancels the statement on the target and clears the session', function () {
     [, , , , , $request] = stopSetup(['backend_session' => 'stamp-9']);
 
@@ -409,7 +550,7 @@ test('Cancel: stopping a transactional write between statements rolls the whole 
     Notification::fake();
     $request = stopExecutorSetup(
         "UPDATE customers SET active = 0 WHERE id = 1; UPDATE customers SET name = 'changed' WHERE id = 2",
-        ['type' => 'write'],
+        ['type' => 'write', 'is_transaction' => true, 'statement_count' => 2],
     );
     $owner = $request->requester;
     $dbFile = $request->connection->database;
@@ -740,6 +881,52 @@ test('Cancel: a control connection that cannot be used yields false instead of a
 
     expect(app(BackendCanceller::class)->cancel($connection, 7))->toBeFalse();
 });
+
+test('Cancel: a target that accepts and never answers is given up on in bounded time, under one identity only', function (DbDriver $driver) {
+    [$silent, $port] = StepProcess::silentTarget($driver->value);
+
+    try {
+        $connection = Connection::factory()->create([
+            'driver' => $driver,
+            'host' => '127.0.0.1',
+            'port' => (string) $port,
+            'options' => [],
+            'read_username' => 'reader',
+            'read_password' => 'secret',
+        ]);
+
+        $startedAt = microtime(true);
+
+        expect(app(BackendCanceller::class)->cancel($connection, 4242, null, asReader: true))->toBeFalse()
+            // pdo_pgsql waits for the answer until the signalling process is killed; a second identity would double that.
+            ->and(microtime(true) - $startedAt)->toBeLessThan(BackendCanceller::SIGNAL_TIMEOUT_SECONDS + 6.0);
+    } finally {
+        $silent->stop(0);
+    }
+})->with([DbDriver::Pgsql, DbDriver::Mysql]);
+
+test('Cancel: a signal that cannot connect is logged with the connection, the identity and the driver\'s own error code', function (DbDriver $driver, string $code) {
+    // A port nothing listens on: refused at once.
+    $free = stream_socket_server('tcp://127.0.0.1:0');
+    $port = (string) substr(strrchr((string) stream_socket_get_name($free, false), ':'), 1);
+    fclose($free);
+
+    $connection = Connection::factory()->create(['driver' => $driver, 'host' => '127.0.0.1', 'port' => $port, 'options' => []]);
+    Log::spy();
+
+    expect(app(BackendCanceller::class)->cancel($connection, 4242))->toBeFalse();
+
+    Log::shouldHaveReceived('warning')->once()->with('Could not signal the target session to stop a statement.', [
+        'connection_id' => $connection->id,
+        'read_identity' => false,
+        'exception' => QueryException::class,
+        'code' => $code,
+        'exit_code' => 11,
+    ]);
+})->with([
+    'pgsql' => [DbDriver::Pgsql, '7'],
+    'mysql' => [DbDriver::Mysql, '2002'],
+]);
 
 test('Cancel: the session id is read through the raw PDO and a failure is just null', function () {
     $canceller = app(BackendCanceller::class);
